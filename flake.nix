@@ -58,76 +58,90 @@
 
                 services.oauth-broker = {
                   enable = true;
-                  environmentFile = "/var/lib/oauth-broker/secrets.env";
-
-                  server = {
-                    proxyListen = "127.0.0.1:8090";
-                    uiListen = "127.0.0.1:8092";
-                    refreshMarginSecs = 300;
-                    pendingAuthTtlSecs = 600;
-                  };
-
-                  proxy = {
-                    authTokenEnv = "GATEWAY_BEARER_TOKEN";
-                    connectTimeoutSecs = 10;
-                    stripWwwAuthenticate = true;
-                  };
-
-                  ui = {
-                    publicBaseUrl = "https://auth.example.com";
-                    title = "Example Broker";
-                  };
-
-                  storage = {
-                    type = "encrypted_file";
-                    keyFile = "/var/lib/oauth-broker/storage.key";
-                  };
+                  uid = 900;
+                  gid = 900;
 
                   credentials = {
-                    static-api = {
-                      type = "static";
-                      tokenEnv = "STATIC_API_TOKEN";
-                      scheme = "Bearer";
-                    };
-                    oauth-provider = {
-                      type = "oauth_static";
-                      authServer = "https://accounts.example.com";
-                      clientIdEnv = "OAUTH_CLIENT_ID";
-                      clientSecretEnv = "OAUTH_CLIENT_SECRET";
-                      scopes = [
-                        "read"
-                        "write"
-                      ];
-                      extraAuthParams = {
-                        access_type = "offline";
-                        prompt = "consent";
-                      };
-                    };
-                    dcr-provider = {
-                      type = "oauth_dcr";
-                      resource = "https://api.example.com/v1";
-                      clientName = "oauth-broker-check";
-                    };
+                    "storage.key" = "/run/secrets/oauth-broker/storage.key";
+                    "operator.token" = "/run/secrets/oauth-broker/operator.token";
+                    "client.token" = "/run/secrets/oauth-broker/client.token";
+                    "static-api.token" = "/run/secrets/oauth-broker/static-api.token";
+                    "oauth-provider.client_secret" = "/run/secrets/oauth-broker/oauth-provider.client_secret";
                   };
 
-                  routes = {
-                    "/static" = {
-                      credential = "static-api";
-                      upstream = "https://static.example.com/api";
-                      extraHeaders."X-Forwarded-Service" = "static-api";
+                  settings = {
+                    server = {
+                      proxy_listen = "127.0.0.1:8090";
+                      ui_listen = "127.0.0.1:8092";
+                      refresh_margin_secs = 300;
+                      pending_auth_ttl_secs = 600;
+                      connect_timeout_secs = 10;
+                      max_concurrent_proxy_requests = 256;
                     };
-                    "/oauth/a" = {
-                      credential = "oauth-provider";
-                      upstream = "https://api-a.example.com/v1";
+
+                    storage = {
+                      key_file = "storage.key";
                     };
-                    "/oauth/b" = {
-                      credential = "oauth-provider";
-                      upstream = "https://api-b.example.com/v2";
-                      stripWwwAuthenticate = false;
+
+                    ui = {
+                      public_base_url = "https://auth.example.com";
+                      title = "Example Broker";
+                      operator_token_file = "operator.token";
                     };
-                    "/dcr" = {
-                      credential = "dcr-provider";
-                      upstream = "https://api.example.com/v1";
+
+                    clients = {
+                      demo = {
+                        token_file = "client.token";
+                        routes = [ "*" ];
+                      };
+                    };
+
+                    credentials = {
+                      static-api = {
+                        type = "static";
+                        token_file = "static-api.token";
+                        header = "X-API-Key";
+                        prefix = "";
+                      };
+                      oauth-provider = {
+                        type = "oauth_static";
+                        auth_server = "https://accounts.example.com";
+                        client_id = "example-oauth-client-id";
+                        client_secret_file = "oauth-provider.client_secret";
+                        scopes = [
+                          "read"
+                          "write"
+                        ];
+                        extra_auth_params = {
+                          access_type = "offline";
+                          prompt = "consent";
+                        };
+                      };
+                      dcr-provider = {
+                        type = "oauth_dcr";
+                        resource = "https://api.example.com/v1";
+                        client_name = "oauth-broker-check";
+                      };
+                    };
+
+                    routes = {
+                      "/static" = {
+                        credential = "static-api";
+                        upstream = "https://static.example.com/api";
+                        extra_headers."X-Forwarded-Service" = "static-api";
+                      };
+                      "/oauth/a" = {
+                        credential = "oauth-provider";
+                        upstream = "https://api-a.example.com/v1";
+                      };
+                      "/oauth/b" = {
+                        credential = "oauth-provider";
+                        upstream = "https://api-b.example.com/v2";
+                      };
+                      "/dcr" = {
+                        credential = "dcr-provider";
+                        upstream = "https://api.example.com/v1";
+                      };
                     };
                   };
                 };
@@ -143,7 +157,7 @@
           "NixOS module assertions failed:\n" + nixpkgs.lib.concatStringsSep "\n" failedAssertions
         );
         pkgs.runCommand "oauth-broker-nixos-module-check" { } ''
-          ${nixpkgs.lib.getExe self.packages.${system}.default} check --config ${configToml} --syntax-only
+          ${nixpkgs.lib.getExe self.packages.${system}.default} check --config ${configToml} --offline
           mkdir -p "$out"
           cp ${configToml} "$out/config.toml"
         '';

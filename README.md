@@ -2,91 +2,125 @@
 
 English | [日本語](README.ja.md)
 
-`oauth-broker` is a standalone OAuth 2.1 token broker and streaming HTTP/SSE reverse proxy shipped as a single Rust binary.
-It handles the OAuth 2.1 token lifecycle (discovery, DCR, PKCE S256, singleflight refresh), constant-time inbound Bearer auth, longest-prefix routing, `WWW-Authenticate` stripping, and a zero-JavaScript operator UI with no external reverse proxy required; TLS termination is left to Tailscale or your preferred edge.
-The broker has zero protocol-specific coupling, so any HTTP/Bearer upstream API works out of the box.
+`oauth-broker` is a standalone OAuth 2.1 token broker, streaming HTTP/SSE reverse proxy, and zero-JavaScript operator UI shipped as a single Rust binary.
+It has zero protocol-specific coupling, so any HTTP API using Bearer tokens or custom static headers works out of the box; inbound TLS termination is delegated to your edge layer (such as Tailscale Serve).
 
-## Runtime Flow
+## Key Features
+
+- **OAuth 2.1 lifecycle**: RFC 9728/8414/OIDC interactive-only discovery with endpoint pinning, RFC 7591 Dynamic Client Registration (DCR), mandatory PKCE S256, RFC 9207 `iss` verification, and RFC 7009 revocation.
+- **Resilient token dispensing**: detached cancel-safe singleflight refresh, stale-while-revalidate, bounded 1× reactive `401` replay (`<= 64 KiB` bodies), and N:1 credential sharing across routes.
+- **Scoped streaming reverse proxy**: per-client Bearer auth with route allowlists, custom static header injection (`InjectAs`), strict proxy status separation (`401` inbound auth only), and streaming HTTP/SSE forwarding with `WWW-Authenticate` and `Set-Cookie` stripped.
+- **Single AEAD vault**: all OAuth state encrypted at rest in `<storage.dir>/state.sealed` (`XChaCha20-Poly1305`, `0700`/`0600`, exclusive `vault.lock`, atomic rename) with no inline secrets in `config.toml`.
+- **Zero-JS operator UI & JSON status**: fail-closed auth (`operator_token_file` or loopback-only unauthenticated mode), stateless HMAC session cookies, Host + Origin CSRF checks, manual-paste loopback callback support, and `GET /api/status`.
+- **2-crate security firewall**: `#![forbid(unsafe_code)]`, secret opacity inside `broker-core`, compile-time verified 384-cell policy table, and an 816-state BFS model checker.
+
+## Architecture Overview
 
 ```text
-API / Agent Clients                              Operator Browser
-        |                                                |
-        | Bearer <gateway-token>                         | Tailnet / HTTPS
-        v                                                v
-+------------------------------------------+   +---------------------------+
-| oauth-broker  proxy_listen (e.g. :8090)  |   | oauth-broker              |
-|  1. Constant-time Bearer auth            |   | ui_listen (e.g. :8092)    |
-|  2. Longest-prefix route match           |   |                           |
-|  3. Singleflight token dispense          |   | Zero-JS HTML UI           |
-|  4. Streaming HTTPS forward              |   |  / , /auth/*              |
-|     (+Authorization, -WWW-Authenticate)  |   |                           |
-+------------------------------------------+   +---------------------------+
-        |
-        | Streaming HTTP / SSE + Upstream Bearer
-        v
-+------------------------------------------+
-| Upstream APIs                            |
-+------------------------------------------+
+API / Agent Clients                                    Operator Browser / CLI
+        |                                                       |
+        | Bearer <client-token>                                 | HTTPS (Edge / Tailnet)
+        v                                                       v
++----------------------------------------+    +------------------------------------+
+| oauth-broker (bin: thin Axum + Maud)   |    | oauth-broker (bin: thin Axum + UI) |
+| proxy_listen (e.g. :8090)              |    | ui_listen (e.g. :8092)             |
+|   GET /healthz                         |    |   GET /healthz, /api/status        |
+|   /* -> Dataplane                      |    |   /, /login, /auth/* -> Operator   |
++-------------------+--------------------+    +-----------------+------------------+
+                    |                                           |
+====================|======== 2-Crate Firewall =================|===================
+                    v                                           v
++----------------------------------------------------------------------------------+
+| broker-core (lib TCB: private secret/sealed/machine/oauth/outbound modules)      |
+|   Dataplane (proxy source)     |   Operator (contravariant sink, 0 token returns)|
+|   - split_inbound & verify     |   - interactive discovery + confirm + DCR       |
+|   - singleflight & 401 replay  |   - PKCE S256 callback / manual paste / revoke  |
+|   - rustls streaming forward   |   - secret-free status report                   |
+|                    \           |          /                                      |
+|                     +--> SealedFile<T> (state.sealed, XChaCha20-Poly1305)        |
++----------------------------------------+-----------------------------------------+
+                                         |
+                                         | Streaming HTTP / SSE + Injected Auth
+                                         v
+                                   Upstream APIs
 ```
 
-No `/token/*` endpoint exists anywhere; upstream tokens are injected directly into outbound HTTPS requests.
-One credential can authenticate multiple upstream routes (N:1), and `config.toml` stays read-only with no inline secrets.
+Neither listener exposes a `/token/*` endpoint; upstream credentials never leave `broker-core`.
 
 ## Quick Start
 
-Build and test with the Nix flake (`nixos-26.05`), then run the CLI:
+### Build, Check & Run
 
 ```bash
-# Build release binary and run workspace tests
+# Build release binary and run workspace tests (incl. compile_fail + BFS model check)
 nix build
 nix develop --command cargo test --workspace
 
-# Validate syntax/schema (build-time safe) or resolve all runtime secrets
-oauth-broker check --config /etc/oauth-broker/config.toml --syntax-only
+# Offline schema/cross-field check (build-time safe; reads zero secret files)
+oauth-broker check --config /etc/oauth-broker/config.toml --offline
+
+# Full preflight check (also verifies secret files exist and are readable)
 oauth-broker check --config /etc/oauth-broker/config.toml
 
-# Run both listeners (proxy_listen and ui_listen)
+# Run proxy_listen and ui_listen
 oauth-broker serve --config /etc/oauth-broker/config.toml
 
-# Inspect secret-free status of configured credentials
-oauth-broker status --config /etc/oauth-broker/config.toml
-oauth-broker status --config /etc/oauth-broker/config.toml --json
+# Query secret-free credential status via operator Bearer token (or UI session cookie)
+curl -sf \
+  -H "Authorization: Bearer $(cat /run/secrets/oauth-broker/operator.token)" \
+  https://auth.example.com/api/status
 ```
 
-Minimal `config.toml` (secrets use `*_env` or `*_file`, never inline values):
+### NixOS Module Snippet
 
-```toml
-[proxy]
-auth_token_env = "GATEWAY_BEARER_TOKEN"
+Import `oauth-broker.nixosModules.default` and configure `services.oauth-broker.settings` (RFC 42 TOML) with systemd `LoadCredential=`:
 
-[ui]
-public_base_url = "https://auth.example.com"
+```nix
+services.oauth-broker = {
+  enable = true;
 
-[storage]
-type = "encrypted_file"
-dir = "/var/lib/oauth-broker/credentials"
-key_file = "/var/lib/oauth-broker/storage.key"
+  # Loaded into $CREDENTIALS_DIRECTORY (zero secrets in /nix/store)
+  credentials = {
+    "storage.key" = "/run/secrets/oauth-broker/storage.key";
+    "operator.token" = "/run/secrets/oauth-broker/operator.token";
+    "agent.token" = "/run/secrets/oauth-broker/agent.token";
+    "google.client_secret" = "/run/secrets/oauth-broker/google.client_secret";
+  };
 
-[credentials.google]
-type = "oauth_static"
-auth_server = "https://accounts.google.com"
-client_id_env = "GOOGLE_CLIENT_ID"
-client_secret_env = "GOOGLE_CLIENT_SECRET"
-scopes = ["https://www.googleapis.com/auth/drive.readonly"]
-
-[routes."/google/drive"]
-credential = "google"
-upstream = "https://www.googleapis.com/drive/v3"
+  settings = {
+    server = {
+      proxy_listen = "127.0.0.1:8090";
+      ui_listen = "127.0.0.1:8092";
+    };
+    storage.key_file = "storage.key"; # dir defaults to /var/lib/oauth-broker/vault
+    ui = {
+      public_base_url = "https://auth.example.com";
+      operator_token_file = "operator.token";
+    };
+    clients.agent = {
+      token_file = "agent.token";
+      routes = [ "/google/drive" ];
+    };
+    credentials.google = {
+      type = "oauth_static";
+      auth_server = "https://accounts.google.com";
+      client_id = "your-client-id.apps.googleusercontent.com";
+      client_secret_file = "google.client_secret";
+      scopes = [ "https://www.googleapis.com/auth/drive.readonly" ];
+    };
+    routes."/google/drive" = {
+      credential = "google";
+      upstream = "https://www.googleapis.com/drive/v3";
+    };
+  };
+};
 ```
-
-On NixOS, import `oauth-broker.nixosModules.default` to declare `services.oauth-broker` with build-time config checks and systemd hardening.
-See [Configuration](docs/configuration.md) for the full `config.toml` reference, storage backends, and NixOS module guide.
 
 ## Documentation
 
-- [Architecture, proofs & security model](docs/architecture.md) — system invariants, compile-time guarantees, 5-crate workspace DAG, network boundaries, and audited TCB.
-- [Configuration, storage & NixOS module](docs/configuration.md) — CLI reference, `config.toml` schema, storage backends, and NixOS module setup.
-- [Multi-provider deployment example](examples/homelab-mcp-gateway.nix) — complete NixOS gateway for Google Workspace, Slack, and Notion.
+- [Architecture & 3-Tier Security Model](docs/architecture.md) — 2-crate firewall, Tier 1 compile-time proofs, Tier 2 BFS model checker & runtime invariants, and Tier 3 external axioms.
+- [Configuration, Endpoints & NixOS Module](docs/configuration.md) — CLI reference, full `config.toml` schema, HTTP endpoints (`/api/status`, UI, proxy), and NixOS RFC 42 module options.
+- [Multi-provider NixOS gateway example](examples/homelab-mcp-gateway.nix) — example consumer brokering Google Workspace, Slack, and Notion MCP servers inside an Incus LXC container.
 
 ## License
 

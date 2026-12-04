@@ -1,0 +1,30 @@
+[package]
+name = "broker-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+chacha20poly1305 = "0.10"
+getrandom = "0.2"
+http = "1"
+http-body-util = "0.1"
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "macros"] }
+tracing = "0.1"
+url = "2"
+zeroize = "1"
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }

@@ -4,201 +4,163 @@ English | [日本語](architecture.ja.md)
 
 Back to [README](../README.md) · See also [Configuration](configuration.md)
 
-`oauth-broker` encodes its correctness and security guarantees directly in
-Rust's type system, affine ownership, and `Cargo.toml` crate boundaries. This
-document traces that design from the root proposition down to the bounded
-Trusted Computing Base (TCB).
+`oauth-broker` separates security claims into three explicit tiers: properties enforced at compile time by `rustc` and `Cargo.toml`, runtime invariants verified by exhaustive state-space exploration and tests, and external axioms outside the broker's control.
+The architecture has zero protocol-specific coupling beyond HTTP and OAuth 2.1.
 
-## 1. System Proposition (`P = L ∧ S`)
-
-Every authorized upstream request receives a valid, fresh `Authorization` header
-over a streaming reverse proxy (`L`), while raw secrets and privileged
-operations stay isolated across types, crates, disk, and network (`S`).
-
-`P = (L1 ∧ L2 ∧ L3 ∧ L4) ∧ (S1 ∧ S2 ∧ S3)`
-
-**Liveness (`L`)**
-
-- **L1 (Valid specs)**: Every configured credential, proxy setting, and route resolves to a complete, valid specification before startup.
-- **L2 (Token lifecycle)**: OAuth 2.1 discovery, dynamic client registration, code exchange, and freshness evaluation yield usable upstream tokens.
-- **L3 (Singleflight refresh)**: Concurrent requests for an expiring token trigger at most one upstream refresh.
-- **L4 (Streaming proxy forwarding)**: Longest-prefix routing forwards HTTP and SSE streams incrementally with RFC 9110 hop-by-hop filtering and without following upstream redirects.
-
-**Safety (`S`)**
-
-- **S1 (Secret non-leakage)**: No `/token/*` HTTP endpoint exists; affine `!Clone` `AuthorizedHeader` moves directly from `TokenDispenser` into outbound `rustls` HTTPS, while raw secrets never leak into logs, errors, status views, or accidental serialization.
-- **S2 (Authority & flow isolation)**: Inbound proxy traffic requires a constant-time `VerifiedGatewayToken`, upstream `WWW-Authenticate` headers are stripped via `SanitizedUpstreamResponse`, the operator UI cannot dispense tokens, cross-site POSTs require `SameOriginPost`, and callback `state` is affine and single-use (`VerifiedHandshake`).
-- **S3 (Staged config & authenticated storage)**: A single `config.toml` unifies `credentials`, `proxy`, and `routes` through `RawConfig -> SyntaxCheckedConfig -> ResolvedConfig` (so build-time checks never touch runtime secrets), while persisted tokens use atomic `0600` files and AAD-bound AEAD at rest.
-
-## 2. Curry-Howard Mapping (`Proposition -> Rust Type & Cargo Boundary`)
-
-| Prop | Invariant | Compile-time mechanism |
-|---|---|---|
-| `L1` | Complete credential, proxy & route specs | `CredentialSpec`, `DiscoveryMode`, `StaticSpec::new`, `RouteTable` |
-| `L2` | Checked freshness & refresh evidence | `TokenSet::refresh_decision` -> `RefreshDecision<'a>` |
-| `L3` | Lock-gated singleflight refresh | Private `RefreshPermit<'a>` + `SingleflightRefresher` |
-| `L4` | Safe longest-prefix streaming proxy | `RoutePrefix`/`RouteSpec`, `build_upstream_client`, `SanitizedUpstreamResponse` |
-| `S1` | Affine secrets & zero `/token/*` exposure | `SecretString`, `!Clone` `AuthorizedHeader`/`PkceVerifier`, zero `serde` in `kernel` |
-| `S2` | Crate-isolated proxy/UI, gateway auth, CSRF, one-time state | `proxy` ⊥ `auth`, `VerifiedGatewayToken(())`, `SanitizedUpstreamResponse`, `SameOriginPost(())`, `!Clone` `VerifiedHandshake` |
-| `S3` | Unified staged config & ID-bound AEAD | `RawConfig` -> `SyntaxCheckedConfig` -> `ResolvedConfig`, `&CredentialId` AAD |
-
-### Affine Secret Witnesses & Compile-Fail Proofs (`SecretString`, `AuthorizedHeader`, `PkceVerifier`)
-
-- `SecretString` (`crates/kernel/src/secret.rs`) zeroizes on drop, compares in constant time (`subtle::ConstantTimeEq`), and omits `Debug`, `Display`, and `Serialize` — breaking accidental `#[derive(Debug/Serialize)]` on any containing struct.
-- `AuthorizedHeader` omits `Clone`, `Copy`, `Display`, and `Serialize`, marks its `HeaderValue` sensitive, and is constructible only inside `oauth-broker-kernel` (`StaticSpec::dispense_header` or `TokenSet::to_authorized_header`).
-- `AuthorizedHeader::into_header_value(self)` consumes the header by move inside `crates/proxy/src/forward.rs`, so a dispensed credential attaches to at most one outbound upstream request.
-- `PkceVerifier` omits `Clone` and `Copy`, zeroizes on drop, derives its RFC 7636 `S256` challenge inside `crates/kernel/src/secret.rs` (`s256_challenge`), and moves once via `into_secret(self)` into `TokenExchangeRequest`.
-- Five `compile_fail` doctests in `crates/kernel/src/secret.rs` verify under `cargo test` that `SecretString` rejects `{:?}`/`{}`, `PkceVerifier` rejects `.clone()`, and `AuthorizedHeader` rejects both `.clone()` and double `into_header_value()`.
-- `TokenSet`, `RegisteredClient`, and `StoredRecord` omit `Serialize` and `Display` (enforced by zero `serde` in `oauth-broker-kernel`); `CredentialStatusView` holds zero secret fields, and callback inputs (`CallbackQuery`, `PasteCallbackForm`) omit `Debug`.
-
-### Gateway Auth & Sanitized Proxy Witnesses (`VerifiedGatewayToken(())`, `SanitizedUpstreamResponse`, `RouteTable`)
-
-- `VerifiedGatewayToken(())` (`crates/proxy/src/gateway_auth.rs`) keeps its inner unit field private to its `FromRequestParts` extractor; `proxy_handler` requires it first and passes it to `forward_request`, making unauthenticated forwarding uncompilable.
-- Under `GatewayAuthMode::Bearer(GatewayToken)`, `GatewayToken::verify_authorization_header` inspects `get_all(AUTHORIZATION)`, rejecting missing, duplicate, or constant-time-mismatched headers with `401` and no `WWW-Authenticate`.
-- `RouteTable::resolve` (`crates/kernel/src/route.rs`) matches pre-sorted longest prefixes on path-segment boundaries, rejects raw or percent-encoded `.`/`..` traversal and backslashes, and rewrites upstream URLs while preserving query strings.
-- `SanitizedUpstreamResponse` (`crates/proxy/src/forward.rs`) keeps its fields and `from_upstream` constructor private so every upstream response strips RFC 9110 §7.6.1 and `Connection`-nominated hop-by-hop headers (plus `WWW-Authenticate` when enabled) before streaming via `Body::from_stream`.
-
-### Singleflight Lock Witness (`RefreshPermit<'a>` + `RefreshDecision`)
-
-- `TokenSet::refresh_decision(now, margin)` returns `Serve`, `Refresh { refresh_token, expired }`, or `ExpiredUnrefreshable`, carrying `&SecretString` evidence without `Option` unwrapping.
-- `SingleflightRefresher` (`crates/proxy/src/singleflight.rs`) owns `OAuthClient` and `CredentialLocks` privately, making outbound `refresh_token` calls unreachable without a private `RefreshPermit<'a>`.
-- `RefreshPermit<'a>` binds an `OwnedMutexGuard<()>` to `&'a CredentialId` and reloads `CredentialStore` (double-checked locking) before refreshing.
-- Routine refreshes omit `scopes` (RFC 6749 §6) to preserve granted scopes; `invalid_grant` clears the stale token while preserving DCR registration.
-
-### Affine Handshake & CSRF Witnesses (`PendingAuth` -> `VerifiedHandshake`, `SameOriginPost(())`)
-
-- `PendingAuth`, `VerifiedHandshake`, and `ResolvedClient` omit `Clone`/`Copy`, with all fields of `PendingAuth` and `VerifiedHandshake` private to `crates/auth/src/pending.rs`.
-- `PendingTable::consume` atomically removes the 256-bit `state`, enforces strict expiry (`now < expires_at`), and preserves entries when a manual paste targets the wrong credential.
-- `VerifiedHandshake::into_exchange(self, code)` consumes the witness by move (moving `PkceVerifier` via `into_secret`) so state replay is a compile error, while newly registered RFC 7591 DCR clients remain in memory until code exchange succeeds.
-- `SameOriginPost(())` (`crates/auth/src/csrf.rs`) keeps its unit field private to its `FromRequestParts` extractor; every state-changing UI `POST` handler (`/auth/start/{cred}`, `/auth/paste/{cred}`, `/auth/revoke/{cred}`) requires it, rejecting any `Sec-Fetch-Site` header (checked via `get_all`) other than `same-origin` or `none` with HTTP `403`.
-
-### 3-Stage Unified Config (`RawConfig -> SyntaxCheckedConfig -> ResolvedConfig`)
-
-- `RawConfig` (`crates/cli/src/config/raw.rs`) parses a single `config.toml` unifying `[server]`, `[proxy]`, `[ui]`, `[storage]`, `[credentials.*]`, and `[routes.*]` with `deny_unknown_fields` and `*_env`/`*_file`-only secret references.
-- `SyntaxCheckedConfig` (`crates/cli/src/config/checked.rs`) has private fields constructible only via `RawConfig::check_syntax()`, validating fail-closed `[proxy]` auth arity, distinct listeners, URLs, `DiscoveryMode`, reserved `extra_auth_params`, route prefixes (forbidding `/_healthz` and `/healthz`), route-to-credential referential integrity, and forbidden route headers without touching runtime secrets (`check --syntax-only`).
-- `ResolvedConfig` (`crates/cli/src/config/resolved.rs`) has private fields constructible only via `SyntaxCheckedConfig::resolve()`, resolving secret references, pre-validating `GatewayToken` and `StaticSpec` headers, and unpacking pure `oauth-broker-kernel` values via `into_parts()`.
-- `oauth_broker_proxy::serve` and `oauth_broker_auth::serve` accept only `kernel` types and constructed controllers, preventing startup on unresolved config; `oauth-broker status` constructs only `AuthController`, never `TokenDispenser`.
-
-## 3. 5-Crate Cargo Workspace DAG & Directory Layout
+## 1. Workspace Topology & Variance Split
 
 ```text
-                        oauth-broker-kernel
-                     (pure domain, zero serde)
-                    /            |             \
-    oauth-broker-infra   oauth-broker-proxy   oauth-broker-auth
-    (vault + protocol)   (dispenser + proxy)  (handshake + UI)
-                    \            |             /
-                            oauth-broker
-                    (crates/cli: config + main)
+                     Spec<SecretPath> + $CREDENTIALS_DIRECTORY
+                                         |
+                                 broker_core::open()
+                         (reads secrets & opens AEAD Vault)
+                                /                  \
+                               v                    v
+                       Dataplane                  Operator
+                   (proxy data source)      (contravariant control sink:
+                           |                 zero token/header returns)
+                           v                           |
+              proxy_listen (e.g. :8090)                v
+              - split_inbound -> verify      ui_listen (e.g. :8092)
+              - longest-prefix routing       - Host + Origin/CSRF guard
+              - 1x bounded 401 replay        - HMAC session + flow cookie
+              - rustls streaming proxy       - zero-JS HTML + /api/status
 ```
-
-Splitting the workspace along security boundaries upgrades isolation from a
-manual `grep` audit to a **`Cargo.toml` + `rustc` compile-time impossibility**.
-Neither sibling crate can import the other or pull forbidden I/O stacks without
-explicitly modifying `Cargo.toml`.
-
-### Crate Dependency Rules (`cargo tree -e normal --depth 1`)
-
-- **`oauth-broker-kernel`**: Root of the DAG with zero `serde`, `toml`, `reqwest`, `oauth2`, `axum`, `maud`, `chacha20poly1305`, or `clap`; domain records cannot derive `Serialize`, so every wire and storage format owns private DTOs in its boundary crate.
-- **`oauth-broker-infra`**: Depends only on `oauth-broker-kernel` (zero `axum`, `maud`, `toml`, `clap`, `oauth-broker-proxy`, or `oauth-broker-auth`).
-- **`oauth-broker-proxy`**: Depends only on `oauth-broker-kernel` (zero `oauth-broker-auth`, `oauth-broker-infra`, `maud`, `oauth2`, `chacha20poly1305`, or `serde`); exports strictly `TokenDispenser`, `build_upstream_client`, `build_router`, `build_router_with_client`, and `serve`.
-- **`oauth-broker-auth`**: Depends only on `oauth-broker-kernel` (zero `oauth-broker-proxy`, `oauth-broker-infra`, `reqwest`, `oauth2`, or `chacha20poly1305`); exports strictly `AuthController`, `router`, and `serve`, making token dispensing or proxying from the UI structurally impossible.
-- **`oauth-broker` (`crates/cli`)**: Sole composition root wiring all four library crates with zero direct `axum`, `reqwest`, `maud`, `oauth2`, or `chacha20poly1305` dependencies; `proxy` and `auth` coordinate exclusively through `kernel` traits and primitives (`CredentialStore`, `OAuthClient`, `CredentialLocks`, `LastErrors`).
-
-### Directory Layout
 
 ```text
 crates/
-├── kernel/                    # oauth-broker-kernel (pure domain, zero serde)
+├── broker-core/            # Trusted Computing Base (lib, #![forbid(unsafe_code)])
 │   ├── src/
-│   │   ├── lib.rs
-│   │   ├── clock.rs           # Clock trait, SystemClock, FakeClock, overflow-safe Duration helpers
-│   │   ├── error.rs           # Layer-scoped error enums
-│   │   ├── id.rs              # Validated CredentialId (path- & URL-safe)
-│   │   ├── oauth.rs           # OAuthClient trait, discover_metadata(), authorization URL builder
-│   │   ├── route.rs           # RoutePrefix, RouteSpec, RouteTable, GatewayAuthMode, ProxySettings
-│   │   ├── secret.rs          # SecretString, EncryptionKey, PkceVerifier, AuthorizedHeader, GatewayToken (+ 5 compile_fail doctests)
-│   │   ├── spec.rs            # CredentialSpec, StaticSpec, OAuthSpec, DiscoveryMode, ServerSettings, UiSettings, StorageSpec
-│   │   ├── store.rs           # CredentialStore trait
-│   │   └── token.rs           # TokenSet, RefreshDecision, StoredRecord, CredentialStatusView, CredentialLocks, LastErrors
-│   └── tests/kernel_test.rs
-├── infra/                     # oauth-broker-infra (vault + outbound OAuth 2.1)
-│   ├── src/
-│   │   ├── lib.rs
-│   │   ├── vault/
-│   │   │   ├── mod.rs         # build_store() & re-exports (codec is private)
-│   │   │   ├── codec.rs       # Private zeroizing persistence DTOs
-│   │   │   ├── file.rs        # ByteStore trait, AtomicFileBackend (0700/0600), FileStore
-│   │   │   ├── aead.rs        # ChaCha20-Poly1305 seal/unseal, EncryptedStore, EncryptedFileStore
-│   │   │   └── memory.rs      # MemoryStore, MemoryByteStore
-│   │   └── protocol/
-│   │       ├── mod.rs         # Protocol facade
-│   │       ├── client.rs      # ReqwestOAuthClient (rustls, redirect::Policy::none())
-│   │       ├── discovery.rs   # RFC 9728 + RFC 8414 / OIDC discovery
-│   │       └── dcr.rs         # RFC 7591 Dynamic Client Registration
-│   └── tests/{vault_test.rs,protocol_test.rs}
-├── proxy/                     # oauth-broker-proxy (dispenser + streaming reverse proxy)
-│   ├── src/
-│   │   ├── lib.rs             # Exports only TokenDispenser, build_upstream_client, build_router*, serve
-│   │   ├── dispenser.rs       # TokenDispenser (new, dispense)
-│   │   ├── singleflight.rs    # Private RefreshPermit<'a> & SingleflightRefresher
-│   │   ├── gateway_auth.rs    # VerifiedGatewayToken(()) constant-time Bearer extractor
-│   │   ├── forward.rs         # Streaming HTTP/SSE forwarder, rustls client, SanitizedUpstreamResponse
-│   │   └── router.rs          # Proxy router (/_healthz, /healthz, fallback) & serve()
-│   └── tests/proxy_test.rs
-├── auth/                      # oauth-broker-auth (handshake + zero-JS UI)
-│   ├── src/
-│   │   ├── lib.rs             # Exports only AuthController, router, serve
-│   │   ├── handshake.rs       # AuthController (start, complete, complete_from_url, revoke, status)
-│   │   ├── pending.rs         # Affine PendingAuth, VerifiedHandshake, PendingTable
-│   │   ├── resolve.rs         # Discovery & DCR client resolution (ResolvedClient)
-│   │   ├── csrf.rs            # SameOriginPost(()) Fetch Metadata extractor
-│   │   ├── views.rs           # Zero-JS maud HTML views & security headers
-│   │   └── router.rs          # Operator UI router (/, /auth/*, /_healthz, /healthz) & serve()
-│   └── tests/auth_test.rs
-└── cli/                       # oauth-broker (config pipeline + composition root)
-    ├── src/
-    │   ├── lib.rs
-    │   ├── main.rs            # CLI (serve / check / status) & sole composition root
-    │   └── config/
-    │       ├── mod.rs
-    │       ├── raw.rs         # Stage 1: RawConfig (TOML, deny_unknown_fields)
-    │       ├── checked.rs     # Stage 2: SyntaxCheckedConfig (build-time validation)
-    │       ├── resolved.rs    # Stage 3: ResolvedConfig (secret resolution -> kernel)
-    │       └── secret_ref.rs  # *_env / *_file loaders & 32-byte key parser
-    └── tests/config_test.rs
+│   │   ├── lib.rs          # Public surface + 4 compile_fail isolation doctests
+│   │   ├── broker.rs       # open() -> (Dataplane, Operator) + proxy/refresh/UI core
+│   │   ├── policy.rs       # const fn decide() + compile-time 384-cell proof (P1–P7)
+│   │   ├── inbound.rs      # split_inbound() -> (InboundAuthSlot, HopStrippedReq)
+│   │   ├── spec.rs         # Parametric Spec<S>, validate_spec(), canonical binding_hash()
+│   │   ├── url.rs          # OutboundUrl vs RedirectUrl vs PublicBaseUrl
+│   │   ├── time.rs         # Std-only UTC RFC 3339 formatter (zero chrono)
+│   │   ├── secret.rs       # [pub(crate)] Nominal Zeroizing secrets, HMAC, KeyedVerifier
+│   │   ├── sealed.rs       # [pub(crate)] SealedFile<T> XChaCha20-Poly1305 AEAD vault
+│   │   ├── machine.rs      # [pub(crate)] Sans-I/O SlotState, PendingTable, BFS + fuzzer
+│   │   ├── oauth.rs        # [pub(crate)] RFC 9728/8414/7591/7636/9207/7009 protocol
+│   │   └── outbound.rs     # [pub(crate)] rustls reqwest client + direct secret injection
+│   └── tests/integration_test.rs
+└── oauth-broker/           # Thin CLI / HTTP shell (bin, #![forbid(unsafe_code)])
+    └── src/                # main.rs (~30-line wiring), config.rs, proxy.rs, ui.rs
 ```
 
-## 4. Network Boundary
+The binary crate (`oauth-broker`) depends only on `broker-core`, `axum`, `maud`, `clap`, `toml`, `tower`, and standard HTTP/tracing utilities.
+It has **zero** direct dependency on `reqwest`, `chacha20poly1305`, `zeroize`, `sha2`, `subtle`, or `getrandom`.
+Across the entire workspace, `oauth2`, `chrono`, `rand`, `async-trait`, and `futures-util` are absent.
 
-- **Dual listeners**: `proxy_listen` (default `127.0.0.1:8090`, serving proxied routes and health probes) and `ui_listen` (default `127.0.0.1:8092`, serving `/`, `/auth/*`, and health probes) bind to distinct sockets enforced by `SyntaxCheckedConfig`.
-- **Zero `/token/*` endpoint**: Neither listener exposes any raw-token endpoint; upstream credentials move directly in-process from `TokenDispenser` into outbound HTTPS requests (`/token/*` and `/auth/*` return `404` on `proxy_listen`, and `/token/*` returns `404` on `ui_listen`).
-- **Unauthenticated health probes**: Both listeners serve unauthenticated `GET /_healthz` and `GET /healthz`, and `SyntaxCheckedConfig` rejects proxy routes under either prefix.
-- **Constant-time inbound Bearer auth**: `proxy_listen` is fail-closed via `[proxy]` (`auth_token_env` XOR `auth_token_file` XOR explicit `allow_unauthenticated = true`), validating strictly one `Authorization: Bearer <token>` header in constant time and rejecting failures with `401` (`Cache-Control: no-store`, no `WWW-Authenticate`).
-- **Streaming forwarding, no redirects, `-WWW-Authenticate`**: Outbound forwarding streams HTTP and SSE bodies without full-body buffering (`request_timeout` defaults to `None`), strips hop-by-hop/`Host`/inbound `Authorization` headers, disables redirects (`redirect::Policy::none()`), applies route `extra_headers` authoritatively, injects `AuthorizedHeader` last over `rustls`, and strips upstream `WWW-Authenticate` by default (`strip_www_authenticate = true`) so clients do not trigger competing OAuth flows.
-- **Zero-JS CSP on UI**: The `maud` HTML UI serves zero JavaScript with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
-- **Inbound TLS at the edge**: Local listeners speak plain HTTP and leave inbound TLS termination and network ACLs to Tailscale (`tailscale serve`) or an existing edge proxy, while all outbound OAuth and upstream proxy connections use `rustls` HTTPS directly.
+## 2. Tier 1 — Compile-Time Guarantees (`rustc`)
 
-## 5. Trusted Computing Base (TCB)
+These properties hold for every binary that compiles, with `#![forbid(unsafe_code)]` in both crates and zero `pub(in crate::...)` upward visibility escapes.
 
-Manual security review is bounded to **8 files** across the workspace (**3**
-secret-exposure sites and **5** boundary/storage primitives). Everything else is
-enforced by `rustc`, affine ownership, and `Cargo.toml` crate isolation.
+| Mechanism | Source | What `rustc` Enforces |
+|---|---|---|
+| 2-crate dependency firewall | `crates/*/Cargo.toml` | `oauth-broker` cannot call `reqwest` or crypto crates directly without changing `Cargo.toml`. |
+| Secret opacity | `broker-core/src/{lib,secret,sealed}.rs` | `secret`, `sealed`, `machine`, `oauth`, and `outbound` are `pub(crate)`; `open(Spec<SecretPath>, creds_dir)` loads secret files inside `broker-core`, so secret types never appear on the public API. |
+| Variance split | `broker-core/src/broker.rs` | `open()` returns disjoint `(Dataplane, Operator)`; `Operator` has zero token or `HeaderValue` return positions (checked by 4 `compile_fail` doctests in `lib.rs`). |
+| Separation-logic inbound split | `broker-core/src/inbound.rs` | `split_inbound(req, extra_strip) -> (InboundAuthSlot, HopStrippedReq)` physically removes `Authorization`, `Host`, RFC 9110 hop-by-hop + `Connection`-nominated headers, and the route's `InjectAs.header` before `HopStrippedReq::arm(GatewayProof, ...)` can build a crate-private `ArmedRequest`. |
+| Linear `!Clone` refresh ownership | `broker-core/src/{secret,machine}.rs` | `RefreshSecret`, `PkceSecret`, and `VaultKey` are `!Clone`; moving `RefreshSecret` out of `GrantState::Active` into `RefreshFlight` makes concurrent refreshes on the same token unrepresentable by move semantics. |
+| Compile-time policy proof | `broker-core/src/policy.rs` | `const fn decide(PolicyCell) -> Decision` is exhaustively model-checked over all 384 cells at build time (`const _: () = { ... }`, Theorems P1–P7). |
 
-### Secret Exposure Boundaries (`expose_secret()` — Strictly 3 Files)
+### Compile-Time Isolation Doctests (`lib.rs`)
 
-Verify with `grep -rn '\.expose_secret(' crates/*/src/` (zero matches in
-`crates/proxy/`, `crates/auth/`, `crates/cli/`, or any other `kernel`/`infra`
-source file):
+Four `compile_fail` doctests in `crates/broker-core/src/lib.rs` execute on every `cargo test` run to lock the public surface:
 
-1. `crates/kernel/src/secret.rs` — `SecretString` / `EncryptionKey` core, `PkceVerifier::s256_challenge`, `AuthorizedHeader::from_scheme_and_token` (`Zeroizing<String>` + `HeaderValue::set_sensitive(true)`), and `GatewayToken::verify_authorization_header` (constant-time `subtle::ConstantTimeEq`).
-2. `crates/infra/src/vault/codec.rs` — Private `TokenSetDto` and `RegisteredClientDto` persistence boundaries, explicitly zeroized in `Drop`.
-3. `crates/infra/src/protocol/client.rs` — Copies `client_secret`, `code`, `pkce_verifier`, and `refresh_token` into `oauth2` wire requests over `rustls` with HTTP redirects disabled (`redirect::Policy::none()`).
+- `broker_core::secret::AccessSecret` cannot be imported outside `broker-core`.
+- `broker_core::sealed::SealedFile` cannot be imported outside `broker-core`.
+- `broker_core::machine::SlotState` cannot be imported outside `broker-core`.
+- `broker_core::Operator` exposes no method returning tokens or `http::HeaderValue`.
 
-### Boundary, Storage & Crypto Primitives (5 Files)
+### Compile-Time Model-Checked Policy Table (`policy.rs`)
 
-1. `crates/infra/src/vault/aead.rs` — ChaCha20-Poly1305 `seal` / `unseal` (`EncryptionKey::as_bytes()`), fresh 96-bit `OsRng` nonce per write, mandatory `&CredentialId` AAD binding, and `Zeroizing` plaintext buffers.
-2. `crates/infra/src/vault/file.rs` — `AtomicFileBackend` enforcing `0700` directories and `0600` files via random sibling temp files (`create_new(true)` / `O_EXCL`), `sync_all()`, atomic `rename()`, and directory fsync.
-3. `crates/proxy/src/gateway_auth.rs` — `VerifiedGatewayToken` `FromRequestParts` extractor enforcing `GatewayAuthMode` and rejecting failures with secret-free `401` (`Cache-Control: no-store`, no `WWW-Authenticate`).
-4. `crates/proxy/src/forward.rs` — `build_upstream_client` (`rustls` + `redirect::Policy::none()`), RFC 9110 hop-by-hop filtering, affine `AuthorizedHeader::into_header_value` move, and `SanitizedUpstreamResponse` (`-WWW-Authenticate` + streaming `Body::from_stream`).
-5. `crates/auth/src/csrf.rs` — `SameOriginPost` `FromRequestParts` check validating every `Sec-Fetch-Site` header via `get_all`.
+Grant lifecycle branching is extracted into a total `const fn decide(PolicyCell) -> Decision` over five finite axes:
+`Freshness` (4) × `RefreshCap` (4) × `ClientKind` (2) × `RegState` (2) × `Trigger` (6) = **384 cells**.
+An exhaustive `const _: () = { ... };` block (analogous to Lean 4 `decide`) evaluates every cell inside `rustc`; breaking any theorem fails compilation:
+
+- **P1 (No expired serve)**: `Missing` or `Expired` never produces `Serve` or `ServeAndSpawnRefresh`.
+- **P2 (Revoke / `invalid_grant` parity)**: `Revoke` and `InvalidGrant` always produce `ClearGrantKeepStage12` identically across all `ClientKind` and `RegState`.
+- **P3 (Singleflight)**: `InFlight` never spawns a second refresh; on `Lease`, it yields `Serve` (`Fresh`/`Stale`), `JoinFlight` (`Expired`), or `NeedsLogin` (`Missing`).
+- **P4 (Refresh capability)**: `NoRefresh` never spawns a refresh.
+- **P5 (Transient resilience)**: `TransientRefreshErr` always produces `RecordTransientKeepGrant` and never clears an active grant.
+- **P6 (Stale-gen 401 dedup)**: `Upstream401StaleGen` on a `Fresh`/`Stale` grant always returns `RetryWithNewGen` without spawning a redundant refresh.
+- **P7 (Backoff respect)**: `Backoff` never spawns a refresh during cooldown (`Serve` if `Fresh`/`Stale`, `NeedsLogin` if `Missing`, `Reject502` if `Expired`).
+
+## 3. Tier 2 — Mechanically Verified & Tested Runtime Invariants
+
+These properties depend on concurrency schedules, I/O ordering, or OS/HTTP boundary enforcement, and are verified by exhaustive model checking, fuzzing, and loopback E2E tests (`cargo test --workspace`).
+
+### Pure Sans-I/O State Machine, BFS Model Checker & Fuzzer (`machine.rs`)
+
+`SlotState` is a pure synchronous state machine taking explicit `(now_mono, now_unix)` timestamps with zero async runtime, network, or filesystem dependencies.
+
+- **Exhaustive BFS model check**: explores **816** reachable canonical states across **8,952** transitions over interleaved `(Lease, Upstream401, RefreshOk/InvalidGrant/Transient, PersistOk/Fail, HandshakeStart/Commit, Revoke, Tick)` schedules with **0** invariant violations (724 orphan refresh revokes, 408 orphan handshake revokes, and 424 disk-persist failure recoveries exercised).
+- **Deterministic schedule fuzzer**: runs **5,000** pseudo-random interleaved steps asserting singleflight, epoch fencing, non-destructive pending lookups, and persist-before-publish invariants after every step.
+
+### Refresh, Epoch Fencing & 3-Stage Monotone Vault (`broker.rs`, `sealed.rs`)
+
+Each OAuth credential stores a 3-stage record in `<storage.dir>/state.sealed`:
+
+| Stage | Stored Data | Populated By | Survives `revoke` / `invalid_grant` | Dropped On |
+|---|---|---|---|---|
+| Stage 1 | `endpoints` (pinned URLs + issuer) | Interactive `begin()` | Yes | `binding_hash` change or confirmed re-discovery |
+| Stage 2 | `registration` (RFC 7591 `client_id`) | Interactive `begin()` (DCR) | Yes | `binding_hash` change or endpoint change |
+| Stage 3 | `grant` (`access`, optional `refresh`, expiry) | `complete()` / refresh | No (cleared identically) | `revoke()`, `invalid_grant`, or `binding_hash` change |
+
+- **Detached cancel-safe refresh**: refreshes execute in detached `tokio::spawn` tasks, so an inbound client disconnect cannot abort an in-flight rotating refresh token.
+- **In-memory `epoch: u64` fencing**: `revoke()` and `commit_handshake()` increment `epoch`. Any refresh or handshake finishing under a stale `epoch` never mutates live state and triggers best-effort RFC 7009 orphan revocation.
+- **Asymmetric write ordering**:
+  - **Grant commit (login / refresh)**: persist encrypted vault **first**, then publish into memory. If disk persistence fails, the new token is not published and the slot restores its prior refresh token under exponential backoff (5s–300s + jitter).
+  - **Revoke**: clear memory and advance `epoch` **first**, then persist vault, then invoke best-effort RFC 7009 revocation.
+- **Stale-while-revalidate**: proactive background refresh starts at `min(refresh_margin_secs, lifetime / 2)` before expiry while continuing to serve the active access token.
+- **Single sealed AEAD vault (`SealedFile<T>`)**: frames the JSON snapshot as `"OBV1" || nonce24 || XChaCha20-Poly1305(plaintext, AAD = "oauth-broker/vault/v1")` with a fresh 24-byte CSPRNG nonce per write. Enforces `symlink_metadata` + `O_NOFOLLOW`, exact `0700` directory and `0600` file modes, exclusive non-blocking `File::try_lock` on `vault.lock`, atomic `state.sealed.tmp` → `fsync` → `rename` → directory `fsync`, and `storage.key_file` strictly outside `storage.dir`.
+
+### Interactive-Only Discovery Pinning (`oauth.rs`)
+
+- Discovery (RFC 9728 protected resource → RFC 8414 / OIDC authorization server) runs **only** inside interactive `Operator::begin()`. Routine refresh uses pinned Stage 1 endpoints and **never** rediscovers.
+- Validation enforces exact `resource` and `issuer` equality, rejects servers excluding PKCE `S256`, forbids HTTP downgrades from HTTPS anchors, caps OAuth responses at 256 KiB, and checks RFC 9207 `iss` callbacks when supported.
+- First discovery or any endpoint change requires explicit operator confirmation bound to the SHA-256 endpoint fingerprint before DCR or authorization redirect.
+
+### Proxy Status Separation & Bounded 401 Replay (`broker.rs`, `outbound.rs`)
+
+Once inbound client auth succeeds (boot-salted constant-time `KeyedVerifier` + per-client route allowlist), `Dataplane` **never** emits HTTP `401`:
+
+| Status | Meaning |
+|---|---|
+| `401` | Inbound client auth failed only (missing, duplicate, or invalid Bearer token; `WWW-Authenticate: Bearer`). |
+| `403` | Authenticated client is not permitted on the matched route prefix. |
+| `405` | `TRACE` or `CONNECT` rejected before routing. |
+| `503` | Missing/expired unrefreshable grant (`needs_login`), streaming upstream `401` triggering detached refresh (`upstream_token_refreshing`, `Retry-After: 1`), or proxy concurrency cap. |
+| `502` | Upstream transport failure, unrecovered upstream `401`, refresh backoff, or upstream `3xx` redirect (`upstream_redirect`; redirects disabled via `redirect::Policy::none()`). |
+
+- **1× reactive 401 replay**: enabled strictly when `body.size_hint().exact() <= 64 KiB`. Stale `token_gen` retries immediately with the newer generation; fresh-generation `401`s trigger at most one forced refresh per 60s cooldown.
+- **Header hygiene**: `OutboundClient` uses `rustls` with `no_proxy()` and marks injected credentials `set_sensitive(true)`. Responses always strip upstream `WWW-Authenticate`, `Set-Cookie`, and RFC 9110 hop-by-hop headers while streaming HTTP/SSE bodies untouched.
+
+### UI Auth, Cookies, CSRF & Typed URLs (`broker.rs`, `url.rs`, `ui.rs`)
+
+- **Fail-closed UI auth**: `operator_token_file` (≥ 16 bytes, rate-limited at 10 failures / 60s) XOR `allow_unauthenticated = true` (loopback `ui_listen` only).
+- **Stateless HMAC session cookie**: `v1.<exp>.<hmac>` (30-day TTL, `HttpOnly; SameSite=Lax; Path=/`, `__Host-` + `Secure` over HTTPS).
+- **Flow-cookie-bound `PendingTable`**: capped at 8 entries per credential / 128 globally; lookup uses non-destructive length-hiding `ct_eq_bytes` so wrong `state` or cookie mismatches never evict a live login flow.
+- **Host + fail-closed CSRF**: all UI routes except `/healthz` validate exact `Host` against `public_base_url`; all `POST` routes require matching `Origin` and reject non-`same-origin` `Sec-Fetch-Site` (`403`). Views are zero-JS `maud` HTML with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`.
+- **Typed URL separation**: `OutboundUrl` permits `https://` or loopback IP literals (`127.0.0.1`, `[::1]`) and rejects `http://localhost`; `RedirectUrl` permits RFC 8252 `http://localhost` for manual-paste flows and is never accepted by `OutboundClient`.
+
+## 4. Tier 3 — External Axioms & Explicit Non-Goals
+
+These assumptions sit outside `oauth-broker` and are not proven by code or tests:
+
+- **Host, kernel & TLS WebPKI trust**: the OS enforces memory isolation, `0700`/`0600` modes, `flock`, and CSPRNG entropy; outbound TLS trusts `rustls` WebPKI roots; inbound TLS and network ACLs on local listeners are delegated to an edge layer (e.g., Tailscale Serve).
+- **Honest configured upstreams**: configured `auth_server` / `resource` origins are trusted to serve one bounded (≤ 256 KiB) discovery document during interactive login; operators review and pin discovered endpoints on the confirmation screen.
+- **No disk rollback protection**: AEAD detects tampering and wrong keys, but cannot prevent an attacker with filesystem write access from replacing `state.sealed` with an older valid sealed copy.
+- **Listener wiring audit (~30 lines)**: `run_serve` in `crates/oauth-broker/src/main.rs` binds `Dataplane` solely to `proxy_listen` and `Operator` solely to `ui_listen`; verifying this wiring requires reading `main.rs` directly.
+
+## 5. Reproducing Verification Checks
+
+```bash
+# Run Tier 1 compile_fail doctests + Tier 2 BFS model checker, fuzzer, and E2E tests
+nix develop --command cargo test --workspace
+
+# Inspect the 2-crate dependency firewall directly
+nix develop --command cargo tree -p oauth-broker -e normal --depth 1
+```

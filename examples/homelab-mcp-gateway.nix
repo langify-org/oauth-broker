@@ -1,7 +1,7 @@
 # Example NixOS configuration deploying `services.oauth-broker` (single binary,
-# no external reverse proxy) inside an Incus LXC container to broker OAuth 2.1
-# tokens for upstream MCP servers (Google Workspace, Slack, Notion) without
-# placing any secrets in Git or `/nix/store`.
+# RFC 42 `settings` + systemd `LoadCredential=`) inside an Incus LXC container
+# to broker OAuth 2.1 tokens for upstream MCP servers (Google Workspace, Slack,
+# Notion) with zero secrets in Git or `/nix/store`.
 #
 # Import alongside `oauth-broker.nixosModules.default`:
 #
@@ -12,137 +12,176 @@
 #     ];
 #   };
 #
-# Runtime secrets on the persistent state volume (`/var/lib/oauth-broker`,
-# mode `0700`, owned by UID/GID 900):
-#   - `/var/lib/oauth-broker/storage.key` (32-byte raw/hex/base64 key, mode 0600)
-#   - `/var/lib/oauth-broker/secrets.env` (mode 0600, `oauth-broker` service):
-#       MCP_GATEWAY_TOKEN=...
-#       GOOGLE_PERSONAL_CLIENT_ID=...
-#       GOOGLE_PERSONAL_CLIENT_SECRET=...
-#       GOOGLE_WORK_CLIENT_ID=...
-#       GOOGLE_WORK_CLIENT_SECRET=...
-#       SLACK_WORK_CLIENT_ID=...
+# Runtime layout:
+#   - Persistent vault volume at `/var/lib/oauth-broker` (mode `0700`, UID/GID 900);
+#     encrypted vault state lives in `/var/lib/oauth-broker/vault` (default `storage.dir`).
+#   - Host secrets directory at `/run/secrets/oauth-broker` (outside `storage.dir`,
+#     populated by sops-nix, agenix, or a read-only host bind-mount, loaded via
+#     systemd `LoadCredential=`):
+#       storage.key                   (32-byte raw/hex/base64 vault encryption key)
+#       operator.token                (operator web UI bearer/login token)
+#       claude.token                  (inbound proxy token for `claude` client)
+#       codex.token                   (inbound proxy token for `codex` client)
+#       google-personal.client_secret (Google OAuth client secret for personal account)
+#       google-work.client_secret     (Google OAuth client secret for work account)
 { ... }:
 let
-  stateDir = "/var/lib/oauth-broker";
+  secretsDir = "/run/secrets/oauth-broker";
 
-  # Shared Google Workspace OAuth 2.1 credential builder (1 credential -> 5 routes).
-  mkGoogleCredential = envPrefix: {
+  googleServices = [
+    "drive"
+    "gmail"
+    "calendar"
+    "docs"
+    "sheets"
+    "slides"
+    "chat"
+    "tasks"
+  ];
+
+  # Shared Google Workspace OAuth 2.1 credential builder (1 credential -> 8 routes).
+  mkGoogleCredential = clientId: secretCredName: {
     type = "oauth_static";
-    authServer = "https://accounts.google.com";
-    clientIdEnv = "${envPrefix}_CLIENT_ID";
-    clientSecretEnv = "${envPrefix}_CLIENT_SECRET";
+    auth_server = "https://accounts.google.com";
+    client_id = clientId;
+    client_secret_file = secretCredName;
     scopes = [
       "https://www.googleapis.com/auth/drive.readonly"
       "https://www.googleapis.com/auth/gmail.readonly"
       "https://www.googleapis.com/auth/calendar.readonly"
       "https://www.googleapis.com/auth/documents.readonly"
       "https://www.googleapis.com/auth/spreadsheets.readonly"
+      "https://www.googleapis.com/auth/presentations.readonly"
+      "https://www.googleapis.com/auth/chat.messages.readonly"
+      "https://www.googleapis.com/auth/tasks.readonly"
     ];
-    pkce = true;
-    extraAuthParams = {
+    extra_auth_params = {
       access_type = "offline";
       prompt = "consent";
     };
   };
 
   # N:1 Google Workspace MCP endpoints sharing a single OAuth credential.
-  mkGoogleRoutes = cred: {
-    "/${cred}/drive" = {
-      credential = cred;
-      upstream = "https://drivemcp.googleapis.com/mcp/v1self";
-    };
-    "/${cred}/gmail" = {
-      credential = cred;
-      upstream = "https://gmailmcp.googleapis.com/mcp/v1self";
-    };
-    "/${cred}/calendar" = {
-      credential = cred;
-      upstream = "https://calendarmcp.googleapis.com/mcp/v1self";
-    };
-    "/${cred}/docs" = {
-      credential = cred;
-      upstream = "https://docsmcp.googleapis.com/mcp/v1self";
-    };
-    "/${cred}/sheets" = {
-      credential = cred;
-      upstream = "https://sheetsmcp.googleapis.com/mcp/v1self";
-    };
-  };
+  mkGoogleRoutes =
+    cred:
+    builtins.listToAttrs (
+      map (svc: {
+        name = "/${cred}/${svc}";
+        value = {
+          credential = cred;
+          upstream = "https://${svc}mcp.googleapis.com/mcp/v1self";
+        };
+      }) googleServices
+    );
+
+  googlePersonalRoutes = mkGoogleRoutes "google-personal";
+  googleWorkRoutes = mkGoogleRoutes "google-work";
 in
 {
-  # Optional: pin UID/GID to match an external persistent storage volume.
-  users.users.oauth-broker.uid = 900;
-  users.groups.oauth-broker.gid = 900;
-
   services.oauth-broker = {
     enable = true;
-    inherit stateDir;
-    environmentFile = "${stateDir}/secrets.env";
 
-    server = {
-      proxyListen = "0.0.0.0:8090";
-      uiListen = "127.0.0.1:8092";
-      refreshMarginSecs = 300;
-      pendingAuthTtlSecs = 600;
-    };
+    # Pin UID/GID to match the Incus persistent volume at `/var/lib/oauth-broker`.
+    uid = 900;
+    gid = 900;
 
-    proxy = {
-      authTokenEnv = "MCP_GATEWAY_TOKEN";
-      connectTimeoutSecs = 10;
-      stripWwwAuthenticate = true;
-    };
+    # Open only the authenticated proxy listener port (8090); keep UI on 127.0.0.1:8092.
+    openFirewall = true;
 
-    ui = {
-      # Public tailnet HTTPS URL (e.g. Tailscale Serve forwarding to 127.0.0.1:8092)
-      # used to build default OAuth callback URLs (`{publicBaseUrl}/auth/callback`).
-      publicBaseUrl = "https://homelab.example.ts.net";
-      title = "Homelab OAuth Broker";
-    };
-
-    storage = {
-      type = "encrypted_file";
-      dir = "${stateDir}/credentials";
-      keyFile = "${stateDir}/storage.key";
-    };
-
+    # Loaded by systemd into `$CREDENTIALS_DIRECTORY` (zero secrets in `/nix/store`,
+    # and `storage.key` is kept strictly outside `settings.storage.dir`).
     credentials = {
-      google-personal = mkGoogleCredential "GOOGLE_PERSONAL";
-      google-work = mkGoogleCredential "GOOGLE_WORK";
-
-      # Slack (public PKCE client with loopback callback + manual paste in UI).
-      slack-work = {
-        type = "oauth_static";
-        resource = "https://mcp.slack.com/mcp";
-        clientIdEnv = "SLACK_WORK_CLIENT_ID";
-        redirectUri = "http://localhost:3118/oauth/callback";
-        pkce = true;
-      };
-
-      # Notion (RFC 9728 / RFC 8414 discovery + RFC 7591 Dynamic Client Registration).
-      notion-work = {
-        type = "oauth_dcr";
-        resource = "https://mcp.notion.com/mcp";
-        pkce = true;
-        clientName = "homelab-oauth-broker";
-      };
+      "storage.key" = "${secretsDir}/storage.key";
+      "operator.token" = "${secretsDir}/operator.token";
+      "claude.token" = "${secretsDir}/claude.token";
+      "codex.token" = "${secretsDir}/codex.token";
+      "google-personal.client_secret" = "${secretsDir}/google-personal.client_secret";
+      "google-work.client_secret" = "${secretsDir}/google-work.client_secret";
     };
 
-    routes =
-      mkGoogleRoutes "google-personal"
-      // mkGoogleRoutes "google-work"
-      // {
-        "/slack-work" = {
-          credential = "slack-work";
-          upstream = "https://mcp.slack.com/mcp";
+    settings = {
+      server = {
+        proxy_listen = "0.0.0.0:8090";
+        ui_listen = "127.0.0.1:8092";
+        refresh_margin_secs = 300;
+        pending_auth_ttl_secs = 600;
+        connect_timeout_secs = 10;
+        max_concurrent_proxy_requests = 256;
+      };
+
+      storage = {
+        # `storage.dir` defaults to "/var/lib/oauth-broker/vault".
+        key_file = "storage.key";
+      };
+
+      ui = {
+        # Public tailnet HTTPS URL (e.g. Tailscale Serve forwarding to 127.0.0.1:8092)
+        # used to build default OAuth callback URLs (`{public_base_url}/auth/callback/{id}`).
+        public_base_url = "https://homelab.example.ts.net";
+        title = "Homelab OAuth Broker";
+        operator_token_file = "operator.token";
+      };
+
+      # Per-client least-privilege route allowlists.
+      clients = {
+        claude = {
+          token_file = "claude.token";
+          routes =
+            builtins.attrNames googlePersonalRoutes
+            ++ builtins.attrNames googleWorkRoutes
+            ++ [
+              "/slack-work"
+              "/notion-work"
+            ];
         };
-        "/notion-work" = {
-          credential = "notion-work";
-          upstream = "https://mcp.notion.com/mcp";
+        codex = {
+          token_file = "codex.token";
+          routes =
+            builtins.attrNames googleWorkRoutes
+            ++ [
+              "/slack-work"
+              "/notion-work"
+            ];
         };
       };
-  };
 
-  # Expose only the authenticated proxy listener; keep the auth UI on 127.0.0.1:8092.
-  networking.firewall.allowedTCPPorts = [ 8090 ];
+      credentials = {
+        google-personal =
+          mkGoogleCredential "your-google-personal-client-id.apps.googleusercontent.com"
+            "google-personal.client_secret";
+        google-work =
+          mkGoogleCredential "your-google-work-client-id.apps.googleusercontent.com"
+            "google-work.client_secret";
+
+        # Slack (public PKCE client with loopback callback + manual paste in UI).
+        slack-work = {
+          type = "oauth_static";
+          resource = "https://mcp.slack.com/mcp";
+          client_id = "your-slack-work-client-id";
+          redirect_uri = "http://localhost:3118/oauth/callback";
+        };
+
+        # Notion (RFC 9728 / RFC 8414 discovery + RFC 7591 Dynamic Client Registration).
+        notion-work = {
+          type = "oauth_dcr";
+          resource = "https://mcp.notion.com/mcp";
+          client_name = "homelab-oauth-broker";
+        };
+      };
+
+      routes =
+        googlePersonalRoutes
+        // googleWorkRoutes
+        // {
+          "/slack-work" = {
+            credential = "slack-work";
+            upstream = "https://mcp.slack.com/mcp";
+          };
+          "/notion-work" = {
+            credential = "notion-work";
+            upstream = "https://mcp.notion.com/mcp";
+          };
+        };
+    };
+  };
 }

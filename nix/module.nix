@@ -1,202 +1,58 @@
-{
-  config,
-  lib,
-  pkgs,
-  ...
-}:
+{ config, lib, pkgs, ... }:
 
 let
   cfg = config.services.oauth-broker;
   t = lib.types;
   opt = type: default: description: lib.mkOption { inherit type default description; };
-  req = type: description: lib.mkOption { inherit type description; };
-  nullStr = opt (t.nullOr t.str) null;
-  cleanAttrs = lib.filterAttrs (_: v: v != null && v != [ ] && v != { });
-  nonNullCount = xs: lib.length (lib.filter (x: x != null) xs);
   assertThat = assertion: message: { inherit assertion message; };
+  settingsFormat = pkgs.formats.toml { };
 
-  isRuntimePath =
-    p:
-    builtins.isString p
-    && lib.hasPrefix "/" p
-    && !(lib.hasPrefix "/nix/store/" p)
-    && !(lib.hasPrefix "${builtins.storeDir}/" p);
+  isStorePath = p: builtins.isPath p || (builtins.isString p && (lib.hasPrefix "/nix/store/" p || lib.hasPrefix "${builtins.storeDir}/" p || builtins.hasContext p));
+  isAbsRuntimePath = p: builtins.isString p && lib.hasPrefix "/" p && !(isStorePath p);
 
-  assertRuntimePath =
-    name: path:
-    assertThat (path == null || isRuntimePath path) "${name} must be an absolute runtime path outside /nix/store";
+  normAbsPath = p:
+    let resolved = lib.foldl' (acc: s: if s == ".." then (if acc == [ ] then [ ] else lib.init acc) else acc ++ [ s ]) [ ] (lib.filter (s: s != "" && s != ".") (lib.splitString "/" p));
+    in "/" + lib.concatStringsSep "/" resolved;
 
-  isValidCredentialId =
-    id:
-    builtins.stringLength id >= 1
-    && builtins.stringLength id <= 64
-    && builtins.match "[a-z0-9][a-z0-9_-]*" id != null;
+  isInsideDir = dir: path:
+    builtins.isString dir && builtins.isString path && lib.hasPrefix "/" dir && lib.hasPrefix "/" path
+    && (let d = normAbsPath dir; p = normAbsPath path; in d == "/" || p == d || lib.hasPrefix "${d}/" p);
 
-  isValidRoutePrefix =
-    prefix:
-    lib.hasPrefix "/" prefix
-    && (prefix == "/" || !(lib.hasSuffix "/" prefix))
-    && !(lib.hasInfix "//" prefix)
-    && !(lib.any (seg: seg == "." || seg == "..") (lib.splitString "/" prefix))
-    && builtins.match ".*[[:space:]?#\\].*" prefix == null
-    && !(lib.any (h: prefix == h || lib.hasPrefix "${h}/" prefix) [ "/healthz" "/_healthz" ]);
+  assertNotStore = name: val: assertThat (val == null || !(isStorePath val)) "${name} must not point to /nix/store or a Nix path literal";
+  attrsOr = x: if builtins.isAttrs x then x else { };
+  storageCfg = attrsOr (cfg.settings.storage or null);
+  uiCfg = attrsOr (cfg.settings.ui or null);
+  storageDir = storageCfg.dir or "${cfg.stateDir}/vault";
+  stateDirNorm = normAbsPath cfg.stateDir;
+  isUnderVarLib = lib.hasPrefix "/var/lib/" stateDirNorm && stateDirNorm != "/var/lib";
+  keyFile = storageCfg.key_file or null;
+  credPaths = cfg.credentials // cfg.encryptedCredentials;
+  resolvedKeyFile = if builtins.isString keyFile && !(lib.hasPrefix "/" keyFile) && builtins.hasAttr keyFile credPaths then credPaths.${keyFile} else keyFile;
+  proxyListen = cfg.settings.server.proxy_listen or "127.0.0.1:8090";
+  proxyPortMatch = if builtins.isString proxyListen then builtins.match ".*:([0-9]+)" proxyListen else null;
+  proxyPort = lib.toIntBase10 (builtins.head proxyPortMatch);
 
-  storageDir =
-    if cfg.storage.type == "memory" then null
-    else if cfg.storage.dir != null then cfg.storage.dir
-    else "${cfg.stateDir}/credentials";
-
-  # Single source of truth: Nix camelCase option -> config.toml snake_case key per credential type.
-  oauthCommon = {
-    authServer = "auth_server";
-    resource = "resource";
-    scopes = "scopes";
-    redirectUri = "redirect_uri";
-    pkce = "pkce";
-    extraAuthParams = "extra_auth_params";
-  };
-  credFieldMaps = {
-    static = { tokenEnv = "token_env"; tokenFile = "token_file"; scheme = "scheme"; };
-    oauth_static = oauthCommon // {
-      authorizationEndpoint = "authorization_endpoint";
-      tokenEndpoint = "token_endpoint";
-      clientId = "client_id";
-      clientIdEnv = "client_id_env";
-      clientIdFile = "client_id_file";
-      clientSecretEnv = "client_secret_env";
-      clientSecretFile = "client_secret_file";
-    };
-    oauth_dcr = oauthCommon // { clientName = "client_name"; };
-  };
-  allCredFields = builtins.attrNames (credFieldMaps.static // credFieldMaps.oauth_static // credFieldMaps.oauth_dcr);
-  disallowedCredFields =
-    cred:
-    lib.filter (
-      k: !(builtins.hasAttr k credFieldMaps.${cred.type}) && k != "pkce" && cred.${k} != null && cred.${k} != [ ] && cred.${k} != { }
-    ) allCredFields;
-
-  credentialToToml =
-    cred:
-    cleanAttrs ({ inherit (cred) type; } // lib.mapAttrs' (k: v: lib.nameValuePair v cred.${k}) credFieldMaps.${cred.type});
-
-  routeToToml =
-    route:
-    cleanAttrs {
-      inherit (route) credential upstream;
-      extra_headers = route.extraHeaders;
-      strip_www_authenticate = route.stripWwwAuthenticate;
-    };
-
-  configAttrs = cleanAttrs {
-    server = {
-      proxy_listen = cfg.server.proxyListen;
-      ui_listen = cfg.server.uiListen;
-      refresh_margin_secs = cfg.server.refreshMarginSecs;
-      pending_auth_ttl_secs = cfg.server.pendingAuthTtlSecs;
-    };
-    proxy = cleanAttrs {
-      auth_token_env = cfg.proxy.authTokenEnv;
-      auth_token_file = cfg.proxy.authTokenFile;
-      allow_unauthenticated = cfg.proxy.allowUnauthenticated;
-      connect_timeout_secs = cfg.proxy.connectTimeoutSecs;
-      request_timeout_secs = cfg.proxy.requestTimeoutSecs;
-      strip_www_authenticate = cfg.proxy.stripWwwAuthenticate;
-    };
-    ui = { public_base_url = cfg.ui.publicBaseUrl; title = cfg.ui.title; };
-    storage = cleanAttrs (
-      { type = cfg.storage.type; }
-      // lib.optionalAttrs (cfg.storage.type != "memory") { dir = storageDir; }
-      // lib.optionalAttrs (cfg.storage.type == "encrypted_file") { key_file = cfg.storage.keyFile; key_env = cfg.storage.keyEnv; }
-    );
-    credentials = lib.mapAttrs (_: credentialToToml) cfg.credentials;
-    routes = lib.mapAttrs (_: routeToToml) cfg.routes;
-  };
-
-  rawConfigFile = (pkgs.formats.toml { }).generate "oauth-broker-raw.toml" configAttrs;
+  rawConfigFile = settingsFormat.generate "oauth-broker-raw.toml" cfg.settings;
   configFile =
     if pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform then
       pkgs.runCommand "oauth-broker.toml" { } ''
-        ${lib.getExe cfg.package} check --config ${rawConfigFile} --syntax-only
+        ${lib.getExe cfg.package} check --config ${rawConfigFile} --offline
         cp ${rawConfigFile} "$out"
       ''
-    else
-      rawConfigFile;
+    else rawConfigFile;
 
-  proxyAuthCount = nonNullCount [ cfg.proxy.authTokenEnv cfg.proxy.authTokenFile ] + (if cfg.proxy.allowUnauthenticated then 1 else 0);
-
-  credentialAssertions = lib.concatLists (
-    lib.mapAttrsToList (
-      id: cred:
-      let
-        p = "services.oauth-broker.credentials.${id}";
-        bad = disallowedCredFields cred;
-      in
-      [
-        (assertThat (isValidCredentialId id) "${p}: id '${id}' must match ^[a-z0-9][a-z0-9_-]{0,63}$")
-        (assertRuntimePath "${p}.tokenFile" cred.tokenFile)
-        (assertRuntimePath "${p}.clientIdFile" cred.clientIdFile)
-        (assertRuntimePath "${p}.clientSecretFile" cred.clientSecretFile)
-        (assertThat (bad == [ ]) "${p}: ${cred.type} cannot set: ${lib.concatStringsSep ", " bad}")
-      ]
-      ++ (
-        if cred.type == "static" then
-          [ (assertThat (nonNullCount [ cred.tokenEnv cred.tokenFile ] == 1) "${p}: static requires exactly one of tokenEnv or tokenFile") ]
-        else if cred.type == "oauth_static" then
-          [
-            (assertThat ((cred.authorizationEndpoint != null) == (cred.tokenEndpoint != null)) "${p}: authorizationEndpoint and tokenEndpoint must be set together or omitted")
-            (assertThat (cred.authorizationEndpoint != null || cred.authServer != null || cred.resource != null) "${p}: oauth_static requires authServer, resource, or explicit endpoints")
-            (assertThat (nonNullCount [ cred.clientId cred.clientIdEnv cred.clientIdFile ] == 1) "${p}: oauth_static requires exactly one of clientId, clientIdEnv, or clientIdFile")
-            (assertThat (nonNullCount [ cred.clientSecretEnv cred.clientSecretFile ] <= 1) "${p}: oauth_static accepts at most one of clientSecretEnv or clientSecretFile")
-          ]
-        else
-          [ (assertThat (cred.resource != null) "${p}: oauth_dcr requires resource") ]
-      )
-    ) cfg.credentials
-  );
-
-  routeAssertions = lib.concatLists (
-    lib.mapAttrsToList (
-      prefix: route:
-      let p = "services.oauth-broker.routes.\"${prefix}\""; in
-      [
-        (assertThat (isValidRoutePrefix prefix) "${p}: invalid route prefix")
-        (assertThat (builtins.hasAttr route.credential cfg.credentials) "${p}: references unknown credential '${route.credential}'")
-        (assertThat (builtins.match "https?://[^/?#@]+(/[^?#]*)?" route.upstream != null) "${p}: upstream '${route.upstream}' must be an http(s):// URL without userinfo, query, or fragment")
-      ]
-    ) cfg.routes
-  );
-
-  credentialSubmodule = t.submodule {
-    options = {
-      type = req (t.enum [ "static" "oauth_static" "oauth_dcr" ]) "Credential type (`static`, `oauth_static`, or `oauth_dcr`).";
-      tokenEnv = nullStr "Env var holding the static token.";
-      tokenFile = nullStr "Runtime file holding the static token (not in /nix/store).";
-      scheme = nullStr "Authorization scheme for static credentials (default: Bearer).";
-      authServer = nullStr "Authorization server issuer URL (RFC 8414 / OIDC).";
-      resource = nullStr "Protected resource URL (RFC 9728 / RFC 8707; required for oauth_dcr).";
-      authorizationEndpoint = nullStr "Explicit OAuth authorization endpoint URL.";
-      tokenEndpoint = nullStr "Explicit OAuth token endpoint URL.";
-      clientId = nullStr "Inline non-secret OAuth client ID.";
-      clientIdEnv = nullStr "Env var holding the OAuth client ID.";
-      clientIdFile = nullStr "Runtime file holding the OAuth client ID (not in /nix/store).";
-      clientSecretEnv = nullStr "Env var holding the OAuth client secret.";
-      clientSecretFile = nullStr "Runtime file holding the OAuth client secret (not in /nix/store).";
-      scopes = opt (t.listOf t.str) [ ] "OAuth scopes requested during authorization.";
-      redirectUri = nullStr "Explicit redirect URI override (default: {ui.publicBaseUrl}/auth/callback).";
-      pkce = opt t.bool true "Whether to use PKCE (S256).";
-      extraAuthParams = opt (t.attrsOf t.str) { } "Extra query parameters appended to the authorization URL.";
-      clientName = nullStr "Client name sent during Dynamic Client Registration (oauth_dcr).";
-    };
-  };
-
-  routeSubmodule = t.submodule {
-    options = {
-      credential = req t.str "Credential ID from `services.oauth-broker.credentials` injected into upstream requests.";
-      upstream = req t.str "Upstream base URL (`http(s)://host[:port][/path]`, no userinfo/query/fragment).";
-      extraHeaders = opt (t.attrsOf t.str) { } "Additional static non-secret headers sent to upstream.";
-      stripWwwAuthenticate = opt (t.nullOr t.bool) null "Per-route override for stripping upstream `WWW-Authenticate` headers.";
-    };
-  };
+  secretFileAssertions =
+    lib.mapAttrsToList (n: p: assertNotStore "services.oauth-broker.credentials.${n}" p) cfg.credentials
+    ++ lib.mapAttrsToList (n: p: assertNotStore "services.oauth-broker.encryptedCredentials.${n}" p) cfg.encryptedCredentials
+    ++ [
+      (assertNotStore "services.oauth-broker.settings.storage.key_file" keyFile)
+      (assertNotStore "services.oauth-broker.settings.ui.operator_token_file" (uiCfg.operator_token_file or null))
+    ]
+    ++ lib.mapAttrsToList (n: c: assertNotStore "services.oauth-broker.settings.clients.${n}.token_file" ((attrsOr c).token_file or null)) (attrsOr (cfg.settings.clients or null))
+    ++ lib.concatLists (lib.mapAttrsToList (n: c: let sc = attrsOr c; in [
+      (assertNotStore "services.oauth-broker.settings.credentials.${n}.token_file" (sc.token_file or null))
+      (assertNotStore "services.oauth-broker.settings.credentials.${n}.client_secret_file" (sc.client_secret_file or null))
+    ]) (attrsOr (cfg.settings.credentials or null)));
 in
 {
   options.services.oauth-broker = {
@@ -209,67 +65,39 @@ in
     };
     user = opt t.str "oauth-broker" "System user running oauth-broker.";
     group = opt t.str "oauth-broker" "System group running oauth-broker.";
+    uid = opt (t.nullOr t.int) null "Optional fixed UID for the default oauth-broker user.";
+    gid = opt (t.nullOr t.int) null "Optional fixed GID for the default oauth-broker group.";
     stateDir = opt t.str "/var/lib/oauth-broker" "Persistent state directory (mode 0700).";
-    environmentFile = nullStr "Runtime systemd EnvironmentFile path (not in /nix/store).";
-
-    server = {
-      proxyListen = opt t.str "127.0.0.1:8090" "Socket address for the streaming HTTP/SSE reverse proxy listener.";
-      uiListen = opt t.str "127.0.0.1:8092" "Socket address for the authorization web UI listener.";
-      refreshMarginSecs = opt t.ints.unsigned 300 "Seconds before expiry to proactively refresh tokens.";
-      pendingAuthTtlSecs = opt t.ints.positive 600 "Lifetime in seconds for pending OAuth authorization states.";
-    };
-
-    proxy = {
-      authTokenEnv = nullStr "Env var holding the inbound proxy Bearer token.";
-      authTokenFile = nullStr "Runtime file holding the inbound proxy Bearer token (not in /nix/store).";
-      allowUnauthenticated = opt t.bool false "Allow unauthenticated proxy requests (mutually exclusive with token auth).";
-      connectTimeoutSecs = opt t.ints.positive 10 "Upstream TCP/TLS connect timeout in seconds.";
-      requestTimeoutSecs = opt (t.nullOr t.ints.positive) null "Optional total upstream request timeout in seconds (omit for SSE).";
-      stripWwwAuthenticate = opt t.bool true "Strip `WWW-Authenticate` headers from upstream responses by default.";
-    };
-
-    ui = {
-      publicBaseUrl = req t.str "Public base URL of the authorization UI used to build default callback URLs.";
-      title = opt t.str "OAuth Broker" "Page title rendered by the authorization web UI.";
-    };
-
-    storage = {
-      type = opt (t.enum [ "encrypted_file" "file" "memory" ]) "file" "Credential storage backend.";
-      dir = nullStr "Directory for file/encrypted_file storage (defaults to stateDir/credentials).";
-      keyFile = nullStr "Runtime path to 32-byte encryption key file for encrypted_file (not in /nix/store).";
-      keyEnv = nullStr "Env var holding 32-byte encryption key for encrypted_file.";
-    };
-
-    credentials = opt (t.attrsOf credentialSubmodule) { } "Declarative credential specifications.";
-    routes = opt (t.attrsOf routeSubmodule) { } "Longest-prefix reverse proxy routes keyed by path prefix.";
+    credentials = opt (t.attrsOf t.path) { } "Credential name to host path map passed via systemd LoadCredential=.";
+    encryptedCredentials = opt (t.attrsOf t.path) { } "Credential name to host path map passed via systemd LoadCredentialEncrypted=.";
+    openFirewall = opt t.bool false "Whether to open only the proxy listener port in the firewall.";
+    settings = opt settingsFormat.type { } "Freeform TOML configuration written to /etc/oauth-broker/config.toml.";
   };
 
   config = lib.mkIf cfg.enable {
+    services.oauth-broker.settings.storage.dir = lib.mkDefault "${cfg.stateDir}/vault";
+
     assertions = [
-      (assertRuntimePath "services.oauth-broker.stateDir" cfg.stateDir)
-      (assertRuntimePath "services.oauth-broker.environmentFile" cfg.environmentFile)
-      (assertThat (cfg.server.proxyListen != cfg.server.uiListen) "services.oauth-broker.server.proxyListen and uiListen must be distinct addresses")
-      (assertThat (proxyAuthCount == 1) "services.oauth-broker.proxy must set exactly one of authTokenEnv, authTokenFile, or allowUnauthenticated = true")
-      (assertRuntimePath "services.oauth-broker.proxy.authTokenFile" cfg.proxy.authTokenFile)
-      (assertThat (builtins.match "[[:space:]]*" cfg.ui.title == null) "services.oauth-broker.ui.title must not be blank")
-      (assertRuntimePath "services.oauth-broker.storage.dir" cfg.storage.dir)
-      (assertRuntimePath "services.oauth-broker.storage.keyFile" cfg.storage.keyFile)
-      (assertThat (cfg.storage.type != "encrypted_file" || ((cfg.storage.keyFile != null) != (cfg.storage.keyEnv != null))) "services.oauth-broker.storage with type = \"encrypted_file\" requires exactly one of keyFile or keyEnv")
-      (assertThat (cfg.storage.type == "encrypted_file" || (cfg.storage.keyFile == null && cfg.storage.keyEnv == null)) "services.oauth-broker.storage.keyFile and keyEnv are only valid for storage.type = \"encrypted_file\"")
-      (assertThat (cfg.storage.type != "memory" || cfg.storage.dir == null) "services.oauth-broker.storage.dir cannot be set when storage.type = \"memory\"")
-    ] ++ credentialAssertions ++ routeAssertions;
+      (assertThat (isAbsRuntimePath cfg.stateDir) "services.oauth-broker.stateDir must be an absolute runtime path outside /nix/store")
+      (assertThat (isAbsRuntimePath storageDir) "services.oauth-broker.settings.storage.dir must be an absolute runtime path outside /nix/store")
+      (assertThat (cfg.uid == null || cfg.user == "oauth-broker") "services.oauth-broker.uid only applies when user is \"oauth-broker\"")
+      (assertThat (cfg.gid == null || cfg.group == "oauth-broker") "services.oauth-broker.gid only applies when group is \"oauth-broker\"")
+      (assertThat (resolvedKeyFile == null || !(isInsideDir storageDir resolvedKeyFile)) "services.oauth-broker.settings.storage.key_file must not be located inside settings.storage.dir")
+      (assertThat (!cfg.openFirewall || proxyPortMatch != null) "services.oauth-broker.openFirewall requires settings.server.proxy_listen to end with :<port>")
+    ] ++ secretFileAssertions;
 
     environment.systemPackages = [ cfg.package ];
     environment.etc."oauth-broker/config.toml".source = configFile;
+    networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall [ proxyPort ];
 
     users.users = lib.optionalAttrs (cfg.user == "oauth-broker") {
-      oauth-broker = { isSystemUser = true; group = cfg.group; home = cfg.stateDir; };
+      oauth-broker = { isSystemUser = true; group = cfg.group; home = cfg.stateDir; } // lib.optionalAttrs (cfg.uid != null) { inherit (cfg) uid; };
     };
-    users.groups = lib.optionalAttrs (cfg.group == "oauth-broker") { oauth-broker = { }; };
+    users.groups = lib.optionalAttrs (cfg.group == "oauth-broker") {
+      oauth-broker = lib.optionalAttrs (cfg.gid != null) { inherit (cfg) gid; };
+    };
 
-    systemd.tmpfiles.rules =
-      lib.optional (cfg.stateDir != "/var/lib/oauth-broker") "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
-      ++ lib.optional (storageDir != null && storageDir != cfg.stateDir) "d ${storageDir} 0700 ${cfg.user} ${cfg.group} -";
+    systemd.tmpfiles.rules = map (d: "d ${d} 0700 ${cfg.user} ${cfg.group} -") (lib.unique [ cfg.stateDir storageDir ]);
 
     systemd.services.oauth-broker = {
       description = "OAuth 2.1 Token Broker daemon";
@@ -280,37 +108,27 @@ in
 
       serviceConfig = {
         Type = "exec";
+        ExecStart = "${lib.getExe cfg.package} serve --config /etc/oauth-broker/config.toml";
         User = cfg.user;
         Group = cfg.group;
-        ExecStartPre = "${lib.getExe cfg.package} check --config ${configFile}";
-        ExecStart = "${lib.getExe cfg.package} serve --config ${configFile}";
-        EnvironmentFile = lib.optional (cfg.environmentFile != null) cfg.environmentFile;
-        StateDirectory = lib.mkIf (cfg.stateDir == "/var/lib/oauth-broker") "oauth-broker";
-        StateDirectoryMode = lib.mkIf (cfg.stateDir == "/var/lib/oauth-broker") "0700";
-        ReadWritePaths = lib.unique ([ cfg.stateDir ] ++ lib.optional (storageDir != null) storageDir);
+        StateDirectory = lib.mkIf isUnderVarLib (lib.removePrefix "/var/lib/" stateDirNorm);
+        StateDirectoryMode = lib.mkIf isUnderVarLib "0700";
+        LoadCredential = lib.mkIf (cfg.credentials != { }) (lib.mapAttrsToList (n: p: "${n}:${p}") cfg.credentials);
+        LoadCredentialEncrypted = lib.mkIf (cfg.encryptedCredentials != { }) (lib.mapAttrsToList (n: p: "${n}:${p}") cfg.encryptedCredentials);
+        ReadWritePaths = [ storageDir ];
         UMask = "0077";
         Restart = "on-failure";
         RestartSec = 3;
       } // lib.mapAttrs (_: lib.mkDefault) {
-        NoNewPrivileges = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectKernelLogs = true;
-        ProtectControlGroups = true;
-        ProtectClock = true;
-        ProtectHostname = true;
+        LimitCORE = 0; ProtectProc = "invisible"; ProcSubset = "pid"; NoNewPrivileges = true;
+        PrivateTmp = true; PrivateDevices = true; ProtectSystem = "strict"; ProtectHome = true;
+        ProtectKernelTunables = true; ProtectKernelModules = true; ProtectKernelLogs = true;
+        ProtectControlGroups = true; ProtectClock = true; ProtectHostname = true;
         RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
-        RestrictNamespaces = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        CapabilityBoundingSet = "";
-        AmbientCapabilities = "";
+        RestrictNamespaces = true; RestrictRealtime = true; RestrictSUIDSGID = true;
+        LockPersonality = true; MemoryDenyWriteExecute = true; SystemCallArchitectures = "native";
+        SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
+        CapabilityBoundingSet = ""; AmbientCapabilities = "";
       };
     };
   };

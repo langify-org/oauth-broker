@@ -6,323 +6,206 @@
 
 ## CLI リファレンス
 
-すべてのサブコマンドは `-c, --config <PATH>` を受け取り、省略時は環境変数 `OAUTH_BROKER_CONFIG` を参照します。
-ログレベルは `RUST_LOG` で制御できます（デフォルト: `info`）。
+どちらのサブコマンドも `-c, --config <PATH>` を受け取り、省略時は `OAUTH_BROKER_CONFIG` を参照します。
+ログレベルは `RUST_LOG` で制御します（既定: `info`）。
+相対パスのシークレットファイルは、設定されていれば `$CREDENTIALS_DIRECTORY`（systemd `LoadCredential=`）基準で解決されます。
 
 | コマンド | フラグ | 動作 |
 |---|---|---|
-| `oauth-broker serve` | `-c, --config <PATH>` | シークレットを解決し、`SIGINT`/`SIGTERM` まで両リスナー（`proxy_listen`・`ui_listen`）を実行 |
-| `oauth-broker check` | `-c, --config <PATH>`, `--syntax-only` | 設定・ルート・シークレットを検証（`--syntax-only` は実行時 env/file 参照を省略） |
-| `oauth-broker status` | `-c, --config <PATH>`, `--json` | 全認証情報の状態をシークレット抜きで表形式または JSON で出力 |
+| `oauth-broker serve` | `-c, --config <PATH>` | `broker-core` 内でシークレット読込と AEAD Vault 開封を行い、`SIGINT`/`SIGTERM` まで両リスナーを実行（最大 10 秒ドレイン）。 |
+| `oauth-broker check` | `-c, --config <PATH>`, `--offline` | TOML 構文と不変条件を検証。`--offline` なしの場合は `vault.lock` を取らずに `storage.dir`（存在時）と全シークレットファイルの存在・可読・サイズ（`64 KiB` 以下）も非破壊で確認。 |
 
 ```bash
 export OAUTH_BROKER_CONFIG=/etc/oauth-broker/config.toml
 
-oauth-broker check --syntax-only   # ビルド時に安全実行可（シークレット未読込）
-oauth-broker check                 # 構文・ルート検証と *_env / *_file の解決
-oauth-broker serve                 # proxy_listen と ui_listen を起動
-oauth-broker status                # 人間向けの表形式で状態出力
-oauth-broker status --json         # 機械可読な JSON で状態出力
+oauth-broker check --offline   # ビルド時安全（シークレット・Vault に一切触れない）
+oauth-broker check             # シークレットファイルの存在・サイズ確認を含む起動前チェック
+oauth-broker serve             # proxy_listen と ui_listen を起動
 ```
-
-`status` はリスナーを起動せず設定済みストレージのみを開き、`CREDENTIAL`・`KIND`・`STATUS`・`EXPIRES (UTC)`・`REFRESH`（エラー記録がある場合は `ERROR` 列も）を表示します。
 
 ## 設定ファイル（`config.toml`）
 
-読み込み時の共通ルール：
+`config.rs` と `broker_core::validate_spec` が共通で強制するルール：
 
-- **厳格なスキーマ（`deny_unknown_fields`）**：未定義のキーがあるとパース時点でエラーになります。
-- **実行時は読み取り専用**：`oauth-broker` は `config.toml` を書き換えないため、`/nix/store` 上のファイルをそのまま渡せます。
-- **認証情報 ID**：`[credentials.<id>]` の `<id>` は `^[a-z0-9][a-z0-9_-]{0,63}$` に一致する必要があります。
-- **シークレット参照（`*_env` / `*_file`）**：トークン・クライアントシークレット・暗号鍵のインライン記述フィールドはありません。
-  - 必須シークレットは `*_env` と `*_file` の **どちらか 1 つだけ** 指定します。
-  - 任意シークレットは **最大 1 つ** 指定できます。
-  - 末尾の `\r` / `\n` は自動で除去され、空文字列はエラーになります。
-- **`extra_auth_params`**：キーは空文字・前後空白不可で、予約済み OAuth パラメータ（`response_type`、`client_id`、`redirect_uri`、`state`、`code_challenge`、`code_challenge_method`）は上書きできません。
+- **厳格スキーマ（`deny_unknown_fields`）**: 未定義キーはすべてパースエラーになります。
+- **読み取り専用・ファイル参照のみ**: `config.toml` への書き戻しはなく、インライン記述や環境変数によるシークレット指定はありません。シークレットファイル上限は `64 KiB`、テキストトークンは末尾 `\r`/`\n` を除去し空値を拒否します。
+- **識別子**: `[clients.<name>]` の `<name>` と `[credentials.<id>]` の `<id>` は `[a-zA-Z0-9_-]{1,64}` に一致する必要があります。
+- **型付き URL**: `OutboundUrl`（`upstream`・`auth_server`・`resource`・明示エンドポイント）は `https://` またはループバック IP リテラル（`http://127.0.0.1`、`http://[::1]`）のみ許可し、`http://localhost`・userinfo・フラグメントを拒否します。`RedirectUrl`（`redirect_uri`）は RFC 8252 の `http://localhost` も許可します。
 
 ### `[server]`
 
-省略可能なセクションです。すべての項目にデフォルト値があります。
+省略可能なセクションです。すべての項目に既定値があります。
 
-| フィールド | 型 | デフォルト | 制約 |
+| フィールド | 型 | 既定値 | 制約 |
 |---|---|---|---|
-| `proxy_listen` | `SocketAddr` | `"127.0.0.1:8090"` | `ui_listen` と異なるアドレス（ポート `0` 除く） |
-| `ui_listen` | `SocketAddr` | `"127.0.0.1:8092"` | `proxy_listen` と異なるアドレス（ポート `0` 除く） |
-| `refresh_margin_secs` | 整数 | `300` | 期限切れ前に先行更新を始める猶予秒数（`>= 0`） |
-| `pending_auth_ttl_secs` | 整数 | `600` | 認可待ち `state`/PKCE の有効秒数（`> 0`） |
-
-`proxy_listen` は未認証の `GET /_healthz`・`GET /healthz` と認証付きリバースプロキシを提供し、`ui_listen` は `/`・`/auth/*` で JavaScript 不使用の運用 UI を提供します。どちらにも `/token/*` は存在しません。
-
-### `[proxy]`
-
-必須セクションです（フェイルクローズ）。
-
-| フィールド | 型 | デフォルト | 制約 |
-|---|---|---|---|
-| `auth_token_env` | 文字列 | — | `auth_token_env` / `auth_token_file` / `allow_unauthenticated = true` から 1 つ |
-| `auth_token_file` | パス | — | インバウンド認証用 Bearer トークンのファイルパス |
-| `allow_unauthenticated` | 真偽値 | `false` | インバウンド認証を明示的に無効化（`auth_token_*` と併用不可） |
-| `connect_timeout_secs` | 整数 | `10` | 上流への TCP/TLS 接続タイムアウト秒数（`> 0`） |
-| `request_timeout_secs` | 整数 | *(なし)* | 上流リクエスト全体のタイムアウト秒数（`> 0`、長期 SSE では省略） |
-| `strip_www_authenticate` | 真偽値 | `true` | 上流レスポンスの `WWW-Authenticate` ヘッダーを既定で除去 |
-
-動作のポイント：
-
-- **フェイルクローズなインバウンド認証**：3 つの認証指定をすべて省略した場合や、`allow_unauthenticated = true` とトークン参照を併用した場合は検証エラーになります。Bearer 照合は定数時間で行われ、重複した `Authorization` ヘッダーも拒否します。
-- **ストリーミング HTTPS 転送**：リクエスト・レスポンス本文を逐次ストリーミング転送（SSE 対応）し、`rustls` を使用して RFC 9110 の hop-by-hop ヘッダーを除去します。また HTTP リダイレクト追従を無効化し、注入済み `Authorization` ヘッダーがリダイレクト先へ漏れるのを防ぎます。
-
-### `[ui]`
-
-必須セクションです。
-
-| フィールド | 型 | デフォルト | 制約 |
-|---|---|---|---|
-| `public_base_url` | URL | *(必須)* | ホスト付き `http`/`https`（クエリ・フラグメント不可） |
-| `title` | 文字列 | `"OAuth Broker"` | 指定時は空白のみ不可 |
+| `proxy_listen` | `SocketAddr` | `"127.0.0.1:8090"` | `ui_listen` と異なるアドレス |
+| `ui_listen` | `SocketAddr` | `"127.0.0.1:8092"` | `proxy_listen` と異なるアドレス |
+| `refresh_margin_secs` | 整数 | `300` | 先行リフレッシュ猶予秒数（`>= 1`、上限 `lifetime / 2`） |
+| `pending_auth_ttl_secs` | 整数 | `600` | 認可待ち `state`/PKCE の有効秒数（`>= 30`） |
+| `connect_timeout_secs` | 整数 | `10` | 上流 TCP/TLS 接続タイムアウト秒数（`>= 1`） |
+| `max_concurrent_proxy_requests` | 整数 | `256` | プロキシ同時処理リクエスト上限（`>= 1`） |
 
 ### `[storage]`
 
-必須セクションです。バックエンド種別と鍵形式は [ストレージバックエンド](#ストレージバックエンド) を参照してください。
+必須セクションです（XChaCha20-Poly1305 AEAD Vault 固定、平文・メモリモードなし）。
+
+| フィールド | 型 | 既定値 | 制約 |
+|---|---|---|---|
+| `dir` | パス | *(必須、NixOS 既定: `"${stateDir}/vault"`)* | `state.sealed` と `vault.lock` を置くディレクトリパス（空不可、`0700`、非シンボリックリンク） |
+| `key_file` | `SecretPath` | *(必須)* | `storage.dir` 外に配置すること。生 32 バイト・64 文字 hex・43/44 文字 base64/base64url に対応 |
+
+### `[ui]`
+
+必須セクションです（フェイルクローズ認証）。
+
+| フィールド | 型 | 既定値 | 制約 |
+|---|---|---|---|
+| `public_base_url` | `PublicBaseUrl` | *(必須)* | `https://` またはループバック IP の `http://`（`http://localhost`・クエリ・フラグメント不可） |
+| `title` | 文字列 | `"OAuth Broker"` | 空白のみ不可 |
+| `operator_token_file` | `SecretPath` | — | `allow_unauthenticated = true` と排他（`16` バイト以上） |
+| `allow_unauthenticated` | 真偽値 | `false` | `operator_token_file` と排他（`server.ui_listen` がループバック時のみ許可） |
+
+### `[clients.<name>]`
+
+1 件以上必須のマップです。プロキシクライアントごとの認証トークンと最小権限ルートを定義します。
+
+| フィールド | 型 | 既定値 | 制約 |
+|---|---|---|---|
+| `token_file` | `SecretPath` | *(必須)* | 受信プロキシ Bearer トークン（`32` バイト以上） |
+| `routes` | 文字列配列 | *(必須)* | `["*"]`（ワイルドカード、個別プレフィックスと併用不可）または定義済みルートプレフィックスの非空配列 |
 
 ### `[credentials.<id>]`
 
-任意のマップです（デフォルトは空）。各エントリで `type` に `static`、`oauth_static`、`oauth_dcr` のいずれかを指定します。
+上流向け認証情報のマップです。`type` に `static`・`oauth_static`・`oauth_dcr` のいずれかを指定します。
 
 #### `type = "static"`
 
-起動時に検証済みの静的 `Authorization` ヘッダーを上流リクエストへ注入します。
+起動時に検証済みの静的ヘッダー（`InjectAs { header, prefix }`）を注入します。
 
-| フィールド | 型 | デフォルト | 制約 |
+| フィールド | 型 | 既定値 | 制約 |
 |---|---|---|---|
-| `token_env` | 文字列 | — | `token_env` / `token_file` のどちらか 1 つ |
-| `token_file` | パス | — | `token_env` / `token_file` のどちらか 1 つ |
-| `scheme` | 文字列 | `"Bearer"` | 有効な HTTP 認証スキーム名 |
+| `token_file` | `SecretPath` | *(必須)* | 非空の UTF-8 シークレットファイル |
+| `header` | 文字列 | `"Authorization"` | 有効な HTTP ヘッダー名（`Host`・`Content-Length`・hop-by-hop は禁止） |
+| `prefix` | 文字列 | `"Authorization"` 時は `"Bearer "`、それ以外は `""` | シークレット先頭に付与する有効なヘッダー値プレフィックス |
 
-#### `type = "oauth_static"`
+#### `type = "oauth_static"` と `type = "oauth_dcr"`
 
-事前登録済みの OAuth 2.1 クライアント向け設定です。
+PKCE `S256` は常に必須で設定項目はありません。
+エンドポイント指定は次の 3 モードから **ちょうど 1 つ** を選びます。
 
-| フィールド | 型 | デフォルト | 制約 |
+1. `auth_server = "<OutboundUrl>"` — 対話ログイン時に RFC 8414 / OIDC ディスカバリを実行。
+2. `resource = "<OutboundUrl>"` — RFC 9728 保護リソース探索（RFC 8707 `resource` パラメータ付与）。`oauth_static` で `client_secret_file` 指定時は**禁止**。
+3. 明示指定 — `auth_url` + `token_url` + 任意の `revocation_url` + 任意の `registration_url`（`oauth_dcr` では**必須**）。別名 `authorization_endpoint`・`token_endpoint`・`revocation_endpoint`・`registration_endpoint` も受理。
+
+| フィールド | 型 | 対象 | 既定値・制約 |
 |---|---|---|---|
-| `auth_server` | URL | — | RFC 8414 / OIDC ディスカバリ用 Issuer URL |
-| `resource` | URL | — | 保護リソース URL（RFC 9728 / RFC 8707） |
-| `authorization_endpoint` | URL | — | `token_endpoint` とセットで指定 |
-| `token_endpoint` | URL | — | `authorization_endpoint` とセットで指定 |
-| `client_id` | 文字列 | — | `client_id` / `*_env` / `*_file` から 1 つ |
-| `client_id_env` | 文字列 | — | クライアント ID の環境変数名 |
-| `client_id_file` | パス | — | クライアント ID のファイルパス |
-| `client_secret_env` | 文字列 | — | 任意（`*_env` / `*_file` は最大 1 つ） |
-| `client_secret_file` | パス | — | 任意（パブリック PKCE では両方省略） |
-| `scopes` | 文字列配列 | `[]` | 認可時に要求するスコープ一覧 |
-| `redirect_uri` | URL | `{ui.public_base_url}/auth/callback` | ループバック指定時は UI の手動ペーストに対応 |
-| `pkce` | 真偽値 | `true` | PKCE S256 を有効化 |
-| `extra_auth_params` | テーブル | `{}` | 認可 URL へ追加するクエリパラメータ |
-
-エンドポイント解決は次の 3 パターンのいずれかを選びます（URL はすべてホスト付き `http`/`https`）。
-
-1. **明示指定**：`authorization_endpoint` と `token_endpoint` を両方設定（`resource` は任意）。片方のみの設定はエラーです。
-2. **Issuer 指定**：`auth_server` を設定（`resource` は任意）。
-3. **リソース指定**：`resource` を設定し、RFC 9728 -> RFC 8414 の順で探索します。
-
-#### `type = "oauth_dcr"`
-
-RFC 9728 / RFC 8414 ディスカバリと RFC 7591 Dynamic Client Registration を使う設定です。
-
-| フィールド | 型 | デフォルト | 制約 |
-|---|---|---|---|
-| `resource` | URL | *(必須)* | RFC 9728 探索先および RFC 8707 リソース識別子 |
-| `auth_server` | URL | — | Issuer を直接指定（RFC 9728 探索を省略） |
-| `scopes` | 文字列配列 | `[]` | 認可時に要求するスコープ一覧 |
-| `redirect_uri` | URL | `{ui.public_base_url}/auth/callback` | ループバック指定時は UI の手動ペーストに対応 |
-| `pkce` | 真偽値 | `true` | PKCE S256 を有効化 |
-| `extra_auth_params` | テーブル | `{}` | 認可 URL へ追加するクエリパラメータ |
-| `client_name` | 文字列 | `"oauth-broker"` | DCR 登録名（指定時は空白のみ不可） |
+| `client_id` | 文字列 | `oauth_static` | 必須・空白のみ不可 |
+| `client_secret_file` | `SecretPath` | `oauth_static` | 任意（パブリック PKCE では省略、`resource` と併用不可） |
+| `client_name` | 文字列 | `oauth_dcr` | 既定 `"oauth-broker"`・空白のみ不可 |
+| `scopes` | 文字列配列 | 両方 | 既定 `[]`（空文字・空白文字不可） |
+| `redirect_uri` | `RedirectUrl` | 両方 | 既定 `{ui.public_base_url}/auth/callback/{id}`。指定時は UI の手動ペーストモードを有効化 |
+| `extra_auth_params` | テーブル | 両方 | 既定 `{}`。`response_type`・`client_id`・`redirect_uri`・`state`・`code_challenge`・`code_challenge_method`・`scope`・`resource` は指定不可 |
 
 ### `[routes."<prefix>"]`
 
-任意のマップです（デフォルトは空）。パスセグメント境界で最長プレフィックス一致を行い、クエリ文字列を保持したまま `upstream` へ転送します。複数ルートで 1 つの認証情報を共有できます（N:1）。
+1 件以上必須のマップです。パスセグメント境界で最長一致し、1 つの認証情報を複数ルートで共有（N:1）できます。
 
-| フィールド | 型 | デフォルト | 制約 |
+| フィールド | 型 | 既定値 | 制約 |
 |---|---|---|---|
-| `credential` | 文字列 | *(必須)* | `[credentials]` に定義済みの ID を指定 |
-| `upstream` | URL | *(必須)* | ホスト付き `http`/`https`（userinfo・クエリ・フラグメント不可） |
-| `extra_headers` | テーブル | `{}` | 上流へ付与する静的・非シークレットヘッダー（クライアント値を上書き） |
-| `strip_www_authenticate` | 真偽値 | `[proxy].strip_www_authenticate` | ルート単位の `WWW-Authenticate` 除去オーバーライド |
+| `credential` | 文字列 | *(必須)* | `[credentials]` に定義済みの ID |
+| `upstream` | `OutboundUrl` | *(必須)* | 転送先ベース URL（クエリ文字列を保持してプレフィックス置換） |
+| `extra_headers` | テーブル | `{}` | 静的・非シークレットヘッダー（`Host`・`Authorization`・`Cookie`・`Content-Length`・hop-by-hop、および対象認証情報の `InjectAs.header` と重複する名前は禁止） |
 
-ルートの検証ルール：
+`<prefix>` は `/` 始まり・末尾 `/` 不可（`"/"` 除く）・`..` / `//` / `\` / `?` / `#` / 空白 / 制御文字を含められず、予約済み `/healthz`（および配下）とも重複できません。
 
-- **プレフィックス（`<prefix>`）**：`/` 始まり・末尾 `/` 不可（`"/"` 除く）・`//`/`.`/`..`/`?`/`#`/`\`・空白・制御文字を含められず、予約済みヘルスエンドポイント（`/_healthz`・`/healthz` および配下）とも重複できません。
-- **`extra_headers`**：有効かつ前後空白のない HTTP ヘッダー名を指定し、`Authorization`・`Host`・`Content-Length` および hop-by-hop ヘッダー（`Connection`、`Keep-Alive`、`Proxy-Authenticate`、`Proxy-Authorization`、`Proxy-Connection`、`TE`、`Trailer`、`Transfer-Encoding`、`Upgrade`）は指定できません。
-
-### 設定例
+### 完全な `config.toml` 例
 
 ```toml
 [server]
 proxy_listen = "127.0.0.1:8090"
 ui_listen = "127.0.0.1:8092"
-refresh_margin_secs = 300
-pending_auth_ttl_secs = 600
 
-[proxy]
-auth_token_env = "GATEWAY_BEARER_TOKEN"
-connect_timeout_secs = 10
-strip_www_authenticate = true
+[storage]
+dir = "/var/lib/oauth-broker/vault"
+key_file = "storage.key"
 
 [ui]
 public_base_url = "https://auth.example.com"
-title = "OAuth Broker"
+title = "Example Broker"
+operator_token_file = "operator.token"
 
-[storage]
-type = "encrypted_file"
-dir = "/var/lib/oauth-broker/credentials"
-key_file = "/var/lib/oauth-broker/storage.key"
+[clients.worker]
+token_file = "worker.token"
+routes = ["/static", "/google/drive", "/dcr"]
 
-[credentials.internal-api]
+[credentials.api-key]
 type = "static"
-token_env = "INTERNAL_API_TOKEN"
-scheme = "Bearer"
+token_file = "api-key.token"
+header = "X-API-Key"
+prefix = ""
 
-[credentials.google-work]
+[credentials.google]
 type = "oauth_static"
 auth_server = "https://accounts.google.com"
-client_id_env = "GOOGLE_CLIENT_ID"
-client_secret_env = "GOOGLE_CLIENT_SECRET"
-scopes = [
-  "https://www.googleapis.com/auth/drive.readonly",
-  "https://www.googleapis.com/auth/gmail.readonly",
-]
-pkce = true
+client_id = "your-client-id.apps.googleusercontent.com"
+client_secret_file = "google.client_secret"
+scopes = ["https://www.googleapis.com/auth/drive.readonly"]
+extra_auth_params = { access_type = "offline", prompt = "consent" }
 
-[credentials.google-work.extra_auth_params]
-access_type = "offline"
-prompt = "consent"
-
-[credentials.notion]
+[credentials.dcr-api]
 type = "oauth_dcr"
-resource = "https://api.example.com/resource"
-scopes = ["read"]
+resource = "https://api.example.com/v1"
 client_name = "oauth-broker"
 
-[routes."/internal"]
-credential = "internal-api"
-upstream = "https://internal.example.com/v1"
-extra_headers = { "X-Forwarded-Service" = "internal-api" }
+[routes."/static"]
+credential = "api-key"
+upstream = "https://static.example.com/api"
+extra_headers = { "X-Forwarded-Service" = "api-key" }
 
 [routes."/google/drive"]
-credential = "google-work"
+credential = "google"
 upstream = "https://www.googleapis.com/drive/v3"
 
-[routes."/google/gmail"]
-credential = "google-work"
-upstream = "https://gmail.googleapis.com/gmail/v1"
-strip_www_authenticate = false
-
-[routes."/notion"]
-credential = "notion"
-upstream = "https://api.example.com/resource"
+[routes."/dcr"]
+credential = "dcr-api"
+upstream = "https://api.example.com/v1"
 ```
 
-## ストレージバックエンド
+## HTTP エンドポイント
 
-| `storage.type` | 必須フィールド | 保存形式 | 特性 |
+| リスナー | エンドポイント | 認証・保護 | 動作 |
 |---|---|---|---|
-| `encrypted_file` | `dir`, `key_file` XOR `key_env` | `<dir>/<id>.json`（ChaCha20-Poly1305 v1） | 保存ごとに 96-bit ナンス生成、ID 束縛 AAD、`0600` アトミック書込 |
-| `file` | `dir` | `<dir>/<id>.json`（平文 JSON） | `0700` ディレクトリ、`0600` アトミック書込（保存時暗号化なし） |
-| `memory` | *(なし)* | インメモリマップ | 揮発性（テスト・ステートレス実行向け） |
-
-補足：
-
-- **暗号鍵の形式**：`key_file` は生 32 バイト・64 文字 hex・32 バイト base64（標準 / URL-safe、パディング有無どちらも可）に対応します。`key_env` は 64 文字 hex または 32 バイト base64 に対応します。
-- **アトミック書き込み**：`file` と `encrypted_file` は `0700` ディレクトリを用意し、同ディレクトリ内のランダム名一時ファイル（`O_EXCL` / `0600`）へ書き込み・`fsync` 後にリネームします。
+| `proxy_listen` | `GET /healthz` | なし | `200 OK` JSON `{"status":"ok"}` |
+| `proxy_listen` | `/*` | クライアント Bearer + ルート許可リスト | ストリーミング転送（`401` 受信認証のみ、`403` 権限外、`405` `TRACE`/`CONNECT`、`503` 未ログイン／ストリーム更新中、`502` 上流エラー／3xx／401） |
+| `ui_listen` | `GET /healthz` | なし | `200 OK` JSON `{"status":"ok"}` |
+| `ui_listen` | `GET /api/status` | `Host` +（セッション Cookie または運用者 Bearer、または無認証ループバック） | `200 OK` シークレット抜き JSON（`credentials[]`: `id`・`kind`・`routes`・`state`・`expires_at`・`has_refresh_token`・`has_dcr_registration`・`pinned_endpoints`・`last_error`・`backoff_active`・`manual_paste`） |
+| `ui_listen` | `GET /login`, `POST /login`, `POST /logout` | `Host`（`POST` は `Origin`/`Sec-Fetch-Site` も必須） | 運用者ログイン（60 秒 10 回失敗で制限）、30 日有効 HMAC セッション Cookie（HTTPS 時は `__Host-ob_session`）発行 |
+| `ui_listen` | `GET /` | `Host` + ブラウザセッション | ゼロ JS の HTML ダッシュボード |
+| `ui_listen` | `POST /auth/start/{id}` | `Host` + `Origin` + セッション | 対話ディスカバリ・確認画面（初回／変更時）・DCR・フロー Cookie 発行とリダイレクト（または手動ペースト画面） |
+| `ui_listen` | `GET /auth/callback/{id}` | `Host` + セッション + フロー Cookie | OAuth 2.1 コールバック（PKCE S256・RFC 9207 `iss`・Vault 永続化） |
+| `ui_listen` | `POST /auth/paste/{id}` | `Host` + `Origin` + セッション + フロー Cookie | ループバック `redirect_uri` 用のコールバック URL / クエリ手動貼付 |
+| `ui_listen` | `POST /auth/revoke/{id}` | `Host` + `Origin` + セッション | Stage 3 グラント失効（Stage 1 エンドポイント・Stage 2 DCR 登録は保持） |
 
 ## NixOS モジュール
 
-Flake は次の出力を提供します。
+Flake 出力: `nixosModules.default`（`package` を自動設定）、`nixosModules.oauth-broker`（単体 `nix/module.nix`）、`overlays.default`、`packages.default`、`checks.{package,nixos-module}`。
 
-- `nixosModules.default` — `nix/module.nix` をインポートし、`services.oauth-broker.package` のデフォルトを本 flake のパッケージに設定。
-- `nixosModules.oauth-broker` — 単体の `nix/module.nix`（`pkgs.oauth-broker` または明示的な `package` 指定が必要）。
-- `overlays.default` — `pkgs.oauth-broker` を追加するオーバーレイ。
+| オプション | 型 | 既定値 | 役割 |
+|---|---|---|---|
+| `services.oauth-broker.enable` | bool | `false` | デーモンと systemd ユニットを有効化 |
+| `services.oauth-broker.package` | package | `pkgs.oauth-broker` | `oauth-broker` パッケージ |
+| `services.oauth-broker.user` / `group` | string | `"oauth-broker"` | 専用システムユーザー・グループ |
+| `services.oauth-broker.uid` / `gid` | int \| null | `null` | 永続ボリューム向け固定 UID/GID（既定ユーザー／グループ時のみ有効） |
+| `services.oauth-broker.stateDir` | string | `"/var/lib/oauth-broker"` | 永続状態ディレクトリ（`0700`、`/nix/store` 外） |
+| `services.oauth-broker.credentials` | `attrsOf path` | `{}` | 認証情報名 → ホストパスのマップ（systemd `LoadCredential=` 出力） |
+| `services.oauth-broker.encryptedCredentials` | `attrsOf path` | `{}` | 認証情報名 → ホストパスのマップ（`LoadCredentialEncrypted=` 出力） |
+| `services.oauth-broker.openFirewall` | bool | `false` | `proxy_listen` の TCP ポートのみ開放（`ui_listen` は非開放） |
+| `services.oauth-broker.settings` | RFC 42 TOML | `{}` | `/etc/oauth-broker/config.toml` へ出力するフリーフォーム TOML（`storage.dir` 既定値は `"${stateDir}/vault"`） |
 
-### オプション構成
+モジュールの保護機能：
 
-| 名前空間 | 役割 | 主なデフォルト |
-|---|---|---|
-| `services.oauth-broker.*` | 実行ユーザー/グループ、状態ディレクトリ、単一 `environmentFile` | `user`/`group = "oauth-broker"`, `stateDir = "/var/lib/oauth-broker"` |
-| `services.oauth-broker.server.*` | リスナーアドレス・タイマー設定 | `proxyListen = "127.0.0.1:8090"`, `uiListen = "127.0.0.1:8092"` |
-| `services.oauth-broker.proxy.*` | インバウンド Bearer 認証・タイムアウト・`WWW-Authenticate` 除去 | `allowUnauthenticated = false`, `connectTimeoutSecs = 10`, `stripWwwAuthenticate = true` |
-| `services.oauth-broker.ui.*` | 公開ベース URL・画面タイトル | `title = "OAuth Broker"` |
-| `services.oauth-broker.storage.*` | ストレージ方式と鍵参照 | `type = "file"`, `dir = "${stateDir}/credentials"` |
-| `services.oauth-broker.credentials.<id>.*` | 認証情報の宣言的定義 | `[credentials.<id>]` の camelCase 版 |
-| `services.oauth-broker.routes."<prefix>".*` | 最長プレフィックスのリバースプロキシルート | `extraHeaders = {}`, `stripWwwAuthenticate = null`（`proxy` を継承） |
+- **ビルド時検証**: `/etc/oauth-broker/config.toml` 生成時に `oauth-broker check --config ... --offline` を実行します。
+- **評価時アサーション**: `credentials`・`encryptedCredentials`・`stateDir`・`storage.dir`・全 `*_file` への `/nix/store/` 指定や Nix パスリテラル、および `storage.dir` 内への `storage.key_file` 配置を拒否します。
+- **systemd ハードニング**: `Type = "exec"`、`UMask = "0077"`、`0700` の `tmpfiles`/`StateDirectory`、`ReadWritePaths = [ storage.dir ]`、上書き可能（`lib.mkDefault`）な厳格隔離（`LimitCORE = 0`、`ProtectProc = "invisible"`、`ProtectSystem = "strict"`、`MemoryDenyWriteExecute = true`、`CapabilityBoundingSet = ""`、システムコール制限）を適用します。
 
-### 設定例
-
-```nix
-{
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-    oauth-broker.url = "github:langify-org/oauth-broker";
-  };
-
-  outputs = { nixpkgs, oauth-broker, ... }: {
-    nixosConfigurations.gateway = nixpkgs.lib.nixosSystem {
-      system = "x86_64-linux";
-      modules = [
-        oauth-broker.nixosModules.default
-        {
-          services.oauth-broker = {
-            enable = true;
-            stateDir = "/var/lib/oauth-broker";
-            environmentFile = "/var/lib/oauth-broker/secrets.env";
-
-            server = {
-              proxyListen = "0.0.0.0:8090";
-              uiListen = "127.0.0.1:8092";
-            };
-
-            proxy = {
-              authTokenEnv = "GATEWAY_BEARER_TOKEN";
-              connectTimeoutSecs = 10;
-              stripWwwAuthenticate = true;
-            };
-
-            ui.publicBaseUrl = "https://auth.example.com";
-
-            storage = {
-              type = "encrypted_file";
-              keyFile = "/var/lib/oauth-broker/storage.key";
-            };
-
-            credentials.google = {
-              type = "oauth_static";
-              authServer = "https://accounts.google.com";
-              clientIdEnv = "GOOGLE_CLIENT_ID";
-              clientSecretEnv = "GOOGLE_CLIENT_SECRET";
-              scopes = [ "https://www.googleapis.com/auth/drive.readonly" ];
-              extraAuthParams = {
-                access_type = "offline";
-                prompt = "consent";
-              };
-            };
-
-            routes."/google/drive" = {
-              credential = "google";
-              upstream = "https://www.googleapis.com/drive/v3";
-            };
-          };
-        }
-      ];
-    };
-  };
-}
-```
-
-### モジュールの検証とハードニング
-
-- **ビルド時検証**：読み取り専用の `/nix/store/...-oauth-broker.toml`（`/etc/oauth-broker/config.toml` へリンク）を生成し、Nix ビルド中に `oauth-broker check --config ... --syntax-only` を実行します。
-- **評価時アサーション**：実行時パス・シークレット系オプションへの `/nix/store/` 指定、`proxyListen == uiListen` の重複、フェイルクローズな `proxy` 認証指定の不備、空白のみの `ui.title`、不正なストレージ・認証情報設定や ID、不正または `/healthz`・`/_healthz` と衝突するルートプレフィックス、不正な上流 URL、未定義の認証情報参照を拒否します。
-- **単一 `environmentFile` と TLS エッジ**：ゲートウェイ認証と上流向けシークレットを 1 つの systemd `EnvironmentFile` から読み込みます。`uiListen` は `127.0.0.1` に留め、Tailscale Serve など任意のエッジで HTTPS 公開する運用を想定しています。
-- **systemd ハードニング**：`Type = "exec"` と `ExecStartPre` の `oauth-broker check --config ...` に加え、`UMask = "0077"`・`0700` ディレクトリ、上書き可能（`lib.mkDefault`）な厳格隔離（`ProtectSystem = "strict"`、`NoNewPrivileges`、`PrivateTmp`、`PrivateDevices`、`MemoryDenyWriteExecute`、ケイパビリティ空）を適用します。
-- **CLI の導入**：`services.oauth-broker.package` を `environment.systemPackages` へ追加するため、ホスト上で `oauth-broker status` をすぐ実行できます。
-
-Google Workspace・Slack・Notion をまとめて運用する完全な NixOS ゲートウェイ構成例は [`examples/homelab-mcp-gateway.nix`](../examples/homelab-mcp-gateway.nix) を参照してください。
+複数プロバイダの完全な NixOS 構成例（利用例として MCP サーバを仲介）は [`examples/homelab-mcp-gateway.nix`](../examples/homelab-mcp-gateway.nix) を参照してください。
