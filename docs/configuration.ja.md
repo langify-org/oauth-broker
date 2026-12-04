@@ -11,20 +11,21 @@
 
 | コマンド | フラグ | 動作 |
 |---|---|---|
-| `oauth-broker serve` | `-c, --config <PATH>` | シークレットを解決し、`SIGINT`/`SIGTERM` まで両リスナーを実行 |
-| `oauth-broker check` | `-c, --config <PATH>`, `--syntax-only` | 設定とシークレットを検証（`--syntax-only` で実行時シークレット参照を省略） |
+| `oauth-broker serve` | `-c, --config <PATH>` | シークレットを解決し、`SIGINT`/`SIGTERM` まで両リスナー（`proxy_listen`・`ui_listen`）を実行 |
+| `oauth-broker check` | `-c, --config <PATH>`, `--syntax-only` | 設定・ルート・シークレットを検証（`--syntax-only` は実行時 env/file 参照を省略） |
 | `oauth-broker status` | `-c, --config <PATH>`, `--json` | 全認証情報の状態をシークレット抜きで表形式または JSON で出力 |
 
 ```bash
 export OAUTH_BROKER_CONFIG=/etc/oauth-broker/config.toml
 
 oauth-broker check --syntax-only   # ビルド時に安全実行可（シークレット未読込）
-oauth-broker check                 # 構文検証と *_env / *_file の解決
-oauth-broker serve                 # token_listen と ui_listen を起動
+oauth-broker check                 # 構文・ルート検証と *_env / *_file の解決
+oauth-broker serve                 # proxy_listen と ui_listen を起動
+oauth-broker status                # 人間向けの表形式で状態出力
 oauth-broker status --json         # 機械可読な JSON で状態出力
 ```
 
-`status` は設定済みストレージを開き、`CREDENTIAL`・`KIND`・`STATUS`・`EXPIRES (UTC)`・`REFRESH`（エラー記録がある場合は `ERROR` 列も）を表示します。
+`status` はリスナーを起動せず設定済みストレージのみを開き、`CREDENTIAL`・`KIND`・`STATUS`・`EXPIRES (UTC)`・`REFRESH`（エラー記録がある場合は `ERROR` 列も）を表示します。
 
 ## 設定ファイル（`config.toml`）
 
@@ -45,10 +46,30 @@ oauth-broker status --json         # 機械可読な JSON で状態出力
 
 | フィールド | 型 | デフォルト | 制約 |
 |---|---|---|---|
-| `token_listen` | `SocketAddr` | `"127.0.0.1:8091"` | `ui_listen` と異なるアドレス（ポート `0` 除く） |
-| `ui_listen` | `SocketAddr` | `"127.0.0.1:8092"` | `token_listen` と異なるアドレス（ポート `0` 除く） |
+| `proxy_listen` | `SocketAddr` | `"127.0.0.1:8090"` | `ui_listen` と異なるアドレス（ポート `0` 除く） |
+| `ui_listen` | `SocketAddr` | `"127.0.0.1:8092"` | `proxy_listen` と異なるアドレス（ポート `0` 除く） |
 | `refresh_margin_secs` | 整数 | `300` | 期限切れ前に先行更新を始める猶予秒数（`>= 0`） |
 | `pending_auth_ttl_secs` | 整数 | `600` | 認可待ち `state`/PKCE の有効秒数（`> 0`） |
+
+`proxy_listen` は未認証の `GET /_healthz`・`GET /healthz` と認証付きリバースプロキシを提供し、`ui_listen` は `/`・`/auth/*` で JavaScript 不使用の運用 UI を提供します。どちらにも `/token/*` は存在しません。
+
+### `[proxy]`
+
+必須セクションです（フェイルクローズ）。
+
+| フィールド | 型 | デフォルト | 制約 |
+|---|---|---|---|
+| `auth_token_env` | 文字列 | — | `auth_token_env` / `auth_token_file` / `allow_unauthenticated = true` から 1 つ |
+| `auth_token_file` | パス | — | インバウンド認証用 Bearer トークンのファイルパス |
+| `allow_unauthenticated` | 真偽値 | `false` | インバウンド認証を明示的に無効化（`auth_token_*` と併用不可） |
+| `connect_timeout_secs` | 整数 | `10` | 上流への TCP/TLS 接続タイムアウト秒数（`> 0`） |
+| `request_timeout_secs` | 整数 | *(なし)* | 上流リクエスト全体のタイムアウト秒数（`> 0`、長期 SSE では省略） |
+| `strip_www_authenticate` | 真偽値 | `true` | 上流レスポンスの `WWW-Authenticate` ヘッダーを既定で除去 |
+
+動作のポイント：
+
+- **フェイルクローズなインバウンド認証**：3 つの認証指定をすべて省略した場合や、`allow_unauthenticated = true` とトークン参照を併用した場合は検証エラーになります。Bearer 照合は定数時間で行われ、重複した `Authorization` ヘッダーも拒否します。
+- **ストリーミング HTTPS 転送**：リクエスト・レスポンス本文を逐次ストリーミング転送（SSE 対応）し、`rustls` を使用して RFC 9110 の hop-by-hop ヘッダーを除去します。また HTTP リダイレクト追従を無効化し、注入済み `Authorization` ヘッダーがリダイレクト先へ漏れるのを防ぎます。
 
 ### `[ui]`
 
@@ -69,7 +90,7 @@ oauth-broker status --json         # 機械可読な JSON で状態出力
 
 #### `type = "static"`
 
-起動時に検証済みの静的 `Authorization` ヘッダーを配布します。
+起動時に検証済みの静的 `Authorization` ヘッダーを上流リクエストへ注入します。
 
 | フィールド | 型 | デフォルト | 制約 |
 |---|---|---|---|
@@ -117,14 +138,35 @@ RFC 9728 / RFC 8414 ディスカバリと RFC 7591 Dynamic Client Registration �
 | `extra_auth_params` | テーブル | `{}` | 認可 URL へ追加するクエリパラメータ |
 | `client_name` | 文字列 | `"oauth-broker"` | DCR 登録名（指定時は空白のみ不可） |
 
+### `[routes."<prefix>"]`
+
+任意のマップです（デフォルトは空）。パスセグメント境界で最長プレフィックス一致を行い、クエリ文字列を保持したまま `upstream` へ転送します。複数ルートで 1 つの認証情報を共有できます（N:1）。
+
+| フィールド | 型 | デフォルト | 制約 |
+|---|---|---|---|
+| `credential` | 文字列 | *(必須)* | `[credentials]` に定義済みの ID を指定 |
+| `upstream` | URL | *(必須)* | ホスト付き `http`/`https`（userinfo・クエリ・フラグメント不可） |
+| `extra_headers` | テーブル | `{}` | 上流へ付与する静的・非シークレットヘッダー（クライアント値を上書き） |
+| `strip_www_authenticate` | 真偽値 | `[proxy].strip_www_authenticate` | ルート単位の `WWW-Authenticate` 除去オーバーライド |
+
+ルートの検証ルール：
+
+- **プレフィックス（`<prefix>`）**：`/` 始まり・末尾 `/` 不可（`"/"` 除く）・`//`/`.`/`..`/`?`/`#`/`\`・空白・制御文字を含められず、予約済みヘルスエンドポイント（`/_healthz`・`/healthz` および配下）とも重複できません。
+- **`extra_headers`**：有効かつ前後空白のない HTTP ヘッダー名を指定し、`Authorization`・`Host`・`Content-Length` および hop-by-hop ヘッダー（`Connection`、`Keep-Alive`、`Proxy-Authenticate`、`Proxy-Authorization`、`Proxy-Connection`、`TE`、`Trailer`、`Transfer-Encoding`、`Upgrade`）は指定できません。
+
 ### 設定例
 
 ```toml
 [server]
-token_listen = "127.0.0.1:8091"
+proxy_listen = "127.0.0.1:8090"
 ui_listen = "127.0.0.1:8092"
 refresh_margin_secs = 300
 pending_auth_ttl_secs = 600
+
+[proxy]
+auth_token_env = "GATEWAY_BEARER_TOKEN"
+connect_timeout_secs = 10
+strip_www_authenticate = true
 
 [ui]
 public_base_url = "https://auth.example.com"
@@ -145,7 +187,10 @@ type = "oauth_static"
 auth_server = "https://accounts.google.com"
 client_id_env = "GOOGLE_CLIENT_ID"
 client_secret_env = "GOOGLE_CLIENT_SECRET"
-scopes = ["openid", "email"]
+scopes = [
+  "https://www.googleapis.com/auth/drive.readonly",
+  "https://www.googleapis.com/auth/gmail.readonly",
+]
 pkce = true
 
 [credentials.google-work.extra_auth_params]
@@ -157,6 +202,24 @@ type = "oauth_dcr"
 resource = "https://api.example.com/resource"
 scopes = ["read"]
 client_name = "oauth-broker"
+
+[routes."/internal"]
+credential = "internal-api"
+upstream = "https://internal.example.com/v1"
+extra_headers = { "X-Forwarded-Service" = "internal-api" }
+
+[routes."/google/drive"]
+credential = "google-work"
+upstream = "https://www.googleapis.com/drive/v3"
+
+[routes."/google/gmail"]
+credential = "google-work"
+upstream = "https://gmail.googleapis.com/gmail/v1"
+strip_www_authenticate = false
+
+[routes."/notion"]
+credential = "notion"
+upstream = "https://api.example.com/resource"
 ```
 
 ## ストレージバックエンド
@@ -184,13 +247,13 @@ Flake は次の出力を提供します。
 
 | 名前空間 | 役割 | 主なデフォルト |
 |---|---|---|
-| `services.oauth-broker.*` | 実行ユーザー、状態ディレクトリ、`environmentFile` | `user`/`group = "oauth-broker"`, `stateDir = "/var/lib/oauth-broker"` |
-| `services.oauth-broker.server.*` | リスナーアドレス・タイマー設定 | `[server]` と同一（`127.0.0.1:8091`, `:8092`） |
-| `services.oauth-broker.ui.*` | 公開ベース URL・画面タイトル | `title = null`（ブローカー既定は `"OAuth Broker"`） |
+| `services.oauth-broker.*` | 実行ユーザー/グループ、状態ディレクトリ、単一 `environmentFile` | `user`/`group = "oauth-broker"`, `stateDir = "/var/lib/oauth-broker"` |
+| `services.oauth-broker.server.*` | リスナーアドレス・タイマー設定 | `proxyListen = "127.0.0.1:8090"`, `uiListen = "127.0.0.1:8092"` |
+| `services.oauth-broker.proxy.*` | インバウンド Bearer 認証・タイムアウト・`WWW-Authenticate` 除去 | `allowUnauthenticated = false`, `connectTimeoutSecs = 10`, `stripWwwAuthenticate = true` |
+| `services.oauth-broker.ui.*` | 公開ベース URL・画面タイトル | `title = "OAuth Broker"` |
 | `services.oauth-broker.storage.*` | ストレージ方式と鍵参照 | `type = "file"`, `dir = "${stateDir}/credentials"` |
-| `services.oauth-broker.credentials.<id>.*` | 認証情報の宣言的定義 | `config.toml` キーの camelCase 版 |
-| `services.oauth-broker.caddy.*` | プロキシ vhost・インバウンド認証・ルート定義 | `virtualHost = "http://:8090"`, `stripWwwAuthenticate = true` |
-| `services.oauth-broker.caddy.ui.*` | `/`・`/auth/*` 用の Caddy vhost | 既定無効（専用 vhost の分離を推奨） |
+| `services.oauth-broker.credentials.<id>.*` | 認証情報の宣言的定義 | `[credentials.<id>]` の camelCase 版 |
+| `services.oauth-broker.routes."<prefix>".*` | 最長プレフィックスのリバースプロキシルート | `extraHeaders = {}`, `stripWwwAuthenticate = null`（`proxy` を継承） |
 
 ### 設定例
 
@@ -212,6 +275,17 @@ Flake は次の出力を提供します。
             stateDir = "/var/lib/oauth-broker";
             environmentFile = "/var/lib/oauth-broker/secrets.env";
 
+            server = {
+              proxyListen = "0.0.0.0:8090";
+              uiListen = "127.0.0.1:8092";
+            };
+
+            proxy = {
+              authTokenEnv = "GATEWAY_BEARER_TOKEN";
+              connectTimeoutSecs = 10;
+              stripWwwAuthenticate = true;
+            };
+
             ui.publicBaseUrl = "https://auth.example.com";
 
             storage = {
@@ -231,21 +305,9 @@ Flake は次の出力を提供します。
               };
             };
 
-            caddy = {
-              enable = true;
-              virtualHost = "http://:8090";
-              authTokenEnv = "GATEWAY_BEARER_TOKEN";
-              environmentFile = "/var/lib/oauth-broker/caddy.env";
-
-              routes."/google/drive" = {
-                credential = "google";
-                upstream = "https://www.googleapis.com/drive/v3";
-              };
-
-              ui = {
-                enable = true;
-                virtualHost = "http://:8093";
-              };
+            routes."/google/drive" = {
+              credential = "google";
+              upstream = "https://www.googleapis.com/drive/v3";
             };
           };
         }
@@ -257,11 +319,10 @@ Flake は次の出力を提供します。
 
 ### モジュールの検証とハードニング
 
-- **ビルド時検証**：読み取り専用の `/nix/store/...-oauth-broker.toml`（`/etc/oauth-broker/config.toml` へリンク）を生成し、Nix ビルド中に `oauth-broker check --syntax-only` を実行します。
-- **評価時アサーション**：実行時パス・シークレット系オプションへの `/nix/store/` 指定、不正な認証情報 ID やフィールド組み合わせ、`/token/*` ルート衝突、`extraHeaders` の `Authorization`、未認証ルート（`allowUnauthenticated = true` 指定時を除く）、ワイルドカードポート衝突を拒否します。
-- **systemd ハードニング**：`ExecStartPre` で `oauth-broker check --config ...` を実行し、`UMask = "0077"`・`0700` ディレクトリに加えて厳格な隔離（`ProtectSystem = "strict"`、`NoNewPrivileges`、`PrivateTmp`、`MemoryDenyWriteExecute`、ケイパビリティ空）を適用します。
-- **Caddy 権限分離**：`caddy.environmentFile` を `services.oauth-broker.environmentFile` と分離し、`/token/*` を `404` で遮断、`{env.<authTokenEnv>}` が未設定または空なら `401` でフェイルクローズします。
-- **Caddy プロキシ既定動作**：最長プレフィックス優先でルーティングし、上流の `WWW-Authenticate` を既定で除去、ストリーミング（`flush_interval -1`）を有効にします。
+- **ビルド時検証**：読み取り専用の `/nix/store/...-oauth-broker.toml`（`/etc/oauth-broker/config.toml` へリンク）を生成し、Nix ビルド中に `oauth-broker check --config ... --syntax-only` を実行します。
+- **評価時アサーション**：実行時パス・シークレット系オプションへの `/nix/store/` 指定、`proxyListen == uiListen` の重複、フェイルクローズな `proxy` 認証指定の不備、空白のみの `ui.title`、不正なストレージ・認証情報設定や ID、不正または `/healthz`・`/_healthz` と衝突するルートプレフィックス、不正な上流 URL、未定義の認証情報参照を拒否します。
+- **単一 `environmentFile` と TLS エッジ**：ゲートウェイ認証と上流向けシークレットを 1 つの systemd `EnvironmentFile` から読み込みます。`uiListen` は `127.0.0.1` に留め、Tailscale Serve など任意のエッジで HTTPS 公開する運用を想定しています。
+- **systemd ハードニング**：`Type = "exec"` と `ExecStartPre` の `oauth-broker check --config ...` に加え、`UMask = "0077"`・`0700` ディレクトリ、上書き可能（`lib.mkDefault`）な厳格隔離（`ProtectSystem = "strict"`、`NoNewPrivileges`、`PrivateTmp`、`PrivateDevices`、`MemoryDenyWriteExecute`、ケイパビリティ空）を適用します。
 - **CLI の導入**：`services.oauth-broker.package` を `environment.systemPackages` へ追加するため、ホスト上で `oauth-broker status` をすぐ実行できます。
 
-Google Workspace・Slack・Notion を Caddy 配下でまとめて運用する完全な構成例は [`examples/homelab-mcp-gateway.nix`](../examples/homelab-mcp-gateway.nix) を参照してください。
+Google Workspace・Slack・Notion をまとめて運用する完全な NixOS ゲートウェイ構成例は [`examples/homelab-mcp-gateway.nix`](../examples/homelab-mcp-gateway.nix) を参照してください。

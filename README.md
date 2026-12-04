@@ -2,57 +2,63 @@
 
 English | [日本語](README.ja.md)
 
-`oauth-broker` is a standalone OAuth 2.1 token broker daemon for reverse proxies such as Caddy (`forward_auth`).
-It handles the OAuth 2.1 token lifecycle (discovery, DCR, PKCE S256, singleflight refresh), `forward_auth` `Authorization` header dispensing, and a zero-JavaScript operator UI; Caddy handles TLS, routing, streaming, and inbound authentication.
+`oauth-broker` is a standalone OAuth 2.1 token broker and streaming HTTP/SSE reverse proxy shipped as a single Rust binary.
+It handles the OAuth 2.1 token lifecycle (discovery, DCR, PKCE S256, singleflight refresh), constant-time inbound Bearer auth, longest-prefix routing, `WWW-Authenticate` stripping, and a zero-JavaScript operator UI with no external reverse proxy required; TLS termination is left to Tailscale or your preferred edge.
 The broker has zero protocol-specific coupling, so any HTTP/Bearer upstream API works out of the box.
 
 ## Runtime Flow
 
 ```text
-API / Agent Client                           Operator Browser
-       |                                            |
-       | Bearer <gateway-token>                     | HTTPS (/, /auth/*)
-       v                                            v
-+-------------------------------+            +-------------------------+
-| Caddy Proxy (e.g. :8090)      |            | Caddy UI (e.g. :8093)   |
-+-------------------------------+            +-------------------------+
-   |                       |                            |
-   | 1. forward_auth       | 2. reverse_proxy           | reverse_proxy
-   |    GET /token/{cred}  |    + Authorization         | /, /auth/*
-   |    <- Authorization   |    - WWW-Authenticate      |
-   v                       v                            v
-+---------------------+  +--------------+    +-------------------------+
-| oauth-broker        |  | Upstream API |    | oauth-broker            |
-| token_listen (:8091)|  +--------------+    | ui_listen (:8092)       |
-+---------------------+                      +-------------------------+
+API / Agent Clients                              Operator Browser
+        |                                                |
+        | Bearer <gateway-token>                         | Tailnet / HTTPS
+        v                                                v
++------------------------------------------+   +---------------------------+
+| oauth-broker  proxy_listen (e.g. :8090)  |   | oauth-broker              |
+|  1. Constant-time Bearer auth            |   | ui_listen (e.g. :8092)    |
+|  2. Longest-prefix route match           |   |                           |
+|  3. Singleflight token dispense          |   | Zero-JS HTML UI           |
+|  4. Streaming HTTPS forward              |   |  / , /auth/*              |
+|     (+Authorization, -WWW-Authenticate)  |   |                           |
++------------------------------------------+   +---------------------------+
+        |
+        | Streaming HTTP / SSE + Upstream Bearer
+        v
++------------------------------------------+
+| Upstream APIs                            |
++------------------------------------------+
 ```
 
-One credential can authenticate multiple upstream routes (N:1).
-The token listener and operator UI run on separate sockets, and `config.toml` stays read-only with no inline secrets.
+No `/token/*` endpoint exists anywhere; upstream tokens are injected directly into outbound HTTPS requests.
+One credential can authenticate multiple upstream routes (N:1), and `config.toml` stays read-only with no inline secrets.
 
 ## Quick Start
 
-Build and test with the Nix flake (`nixos-26.05`), then run the broker CLI:
+Build and test with the Nix flake (`nixos-26.05`), then run the CLI:
 
 ```bash
-# Build release package and run tests
+# Build release binary and run workspace tests
 nix build
-nix develop --command cargo test
+nix develop --command cargo test --workspace
 
 # Validate syntax/schema (build-time safe) or resolve all runtime secrets
 oauth-broker check --config /etc/oauth-broker/config.toml --syntax-only
 oauth-broker check --config /etc/oauth-broker/config.toml
 
-# Run both listeners (token_listen and ui_listen)
+# Run both listeners (proxy_listen and ui_listen)
 oauth-broker serve --config /etc/oauth-broker/config.toml
 
 # Inspect secret-free status of configured credentials
 oauth-broker status --config /etc/oauth-broker/config.toml
+oauth-broker status --config /etc/oauth-broker/config.toml --json
 ```
 
-Minimal `config.toml` (secrets are referenced via `*_env` or `*_file`, never inline):
+Minimal `config.toml` (secrets use `*_env` or `*_file`, never inline values):
 
 ```toml
+[proxy]
+auth_token_env = "GATEWAY_BEARER_TOKEN"
+
 [ui]
 public_base_url = "https://auth.example.com"
 
@@ -66,17 +72,21 @@ type = "oauth_static"
 auth_server = "https://accounts.google.com"
 client_id_env = "GOOGLE_CLIENT_ID"
 client_secret_env = "GOOGLE_CLIENT_SECRET"
-scopes = ["openid", "email"]
+scopes = ["https://www.googleapis.com/auth/drive.readonly"]
+
+[routes."/google/drive"]
+credential = "google"
+upstream = "https://www.googleapis.com/drive/v3"
 ```
 
-On NixOS, import `oauth-broker.nixosModules.default` to configure `services.oauth-broker` and optional Caddy routes declaratively.
-See [Configuration](docs/configuration.md) for the full `config.toml` schema, storage backends, and NixOS module options.
+On NixOS, import `oauth-broker.nixosModules.default` to declare `services.oauth-broker` with build-time config checks and systemd hardening.
+See [Configuration](docs/configuration.md) for the full `config.toml` reference, storage backends, and NixOS module guide.
 
 ## Documentation
 
-- [Architecture, proofs & security model](docs/architecture.md) — system invariants, type-level guarantees, module DAG, proxy boundaries, and TCB audit list.
-- [Configuration, storage & NixOS module](docs/configuration.md) — CLI reference, `config.toml` schema, storage backends, and NixOS/Caddy setup.
-- [Multi-provider deployment example](examples/homelab-mcp-gateway.nix) — complete NixOS + Caddy gateway for Google Workspace, Slack, and Notion.
+- [Architecture, proofs & security model](docs/architecture.md) — system invariants, compile-time guarantees, 5-crate workspace DAG, network boundaries, and audited TCB.
+- [Configuration, storage & NixOS module](docs/configuration.md) — CLI reference, `config.toml` schema, storage backends, and NixOS module setup.
+- [Multi-provider deployment example](examples/homelab-mcp-gateway.nix) — complete NixOS gateway for Google Workspace, Slack, and Notion.
 
 ## License
 

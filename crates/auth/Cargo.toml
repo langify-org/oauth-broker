@@ -1,0 +1,25 @@
+[package]
+name = "oauth-broker-auth"
+description = "Interactive OAuth 2.1 handshake controller and zero-JS operator UI for oauth-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+oauth-broker-kernel = { workspace = true }
+
+axum = { workspace = true }
+chrono = { workspace = true }
+http = { workspace = true }
+maud = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync"] }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+http-body-util = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread"] }
+tower = { workspace = true }

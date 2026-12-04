@@ -1,9 +1,9 @@
-# Example NixOS configuration showing how to deploy `services.oauth-broker`
-# with Caddy inside an Incus LXC container to broker OAuth tokens for upstream
-# MCP endpoints (Google Workspace, Slack, Notion) without storing any secrets
-# in Git or `/nix/store`.
+# Example NixOS configuration deploying `services.oauth-broker` (single binary,
+# no external reverse proxy) inside an Incus LXC container to broker OAuth 2.1
+# tokens for upstream MCP servers (Google Workspace, Slack, Notion) without
+# placing any secrets in Git or `/nix/store`.
 #
-# Import this module alongside `oauth-broker.nixosModules.default`:
+# Import alongside `oauth-broker.nixosModules.default`:
 #
 #   nixosConfigurations.mcp-gateway = nixpkgs.lib.nixosSystem {
 #     modules = [
@@ -12,18 +12,63 @@
 #     ];
 #   };
 #
-# Runtime secrets placed on the persistent state volume (`/var/lib/oauth-broker`,
+# Runtime secrets on the persistent state volume (`/var/lib/oauth-broker`,
 # mode `0700`, owned by UID/GID 900):
-#   - `/var/lib/oauth-broker/storage.key` (32-byte raw/hex/base64 encryption key, mode 0600)
-#   - `/var/lib/oauth-broker/secrets.env` (mode 0600, `oauth-broker` service only):
+#   - `/var/lib/oauth-broker/storage.key` (32-byte raw/hex/base64 key, mode 0600)
+#   - `/var/lib/oauth-broker/secrets.env` (mode 0600, `oauth-broker` service):
+#       MCP_GATEWAY_TOKEN=...
+#       GOOGLE_PERSONAL_CLIENT_ID=...
+#       GOOGLE_PERSONAL_CLIENT_SECRET=...
 #       GOOGLE_WORK_CLIENT_ID=...
 #       GOOGLE_WORK_CLIENT_SECRET=...
 #       SLACK_WORK_CLIENT_ID=...
-#   - `/var/lib/oauth-broker/caddy.env` (mode 0600 root:root, `caddy` service only):
-#       GATEWAY_BEARER_TOKEN=...
 { ... }:
 let
   stateDir = "/var/lib/oauth-broker";
+
+  # Shared Google Workspace OAuth 2.1 credential builder (1 credential -> 5 routes).
+  mkGoogleCredential = envPrefix: {
+    type = "oauth_static";
+    authServer = "https://accounts.google.com";
+    clientIdEnv = "${envPrefix}_CLIENT_ID";
+    clientSecretEnv = "${envPrefix}_CLIENT_SECRET";
+    scopes = [
+      "https://www.googleapis.com/auth/drive.readonly"
+      "https://www.googleapis.com/auth/gmail.readonly"
+      "https://www.googleapis.com/auth/calendar.readonly"
+      "https://www.googleapis.com/auth/documents.readonly"
+      "https://www.googleapis.com/auth/spreadsheets.readonly"
+    ];
+    pkce = true;
+    extraAuthParams = {
+      access_type = "offline";
+      prompt = "consent";
+    };
+  };
+
+  # N:1 Google Workspace MCP endpoints sharing a single OAuth credential.
+  mkGoogleRoutes = cred: {
+    "/${cred}/drive" = {
+      credential = cred;
+      upstream = "https://drivemcp.googleapis.com/mcp/v1self";
+    };
+    "/${cred}/gmail" = {
+      credential = cred;
+      upstream = "https://gmailmcp.googleapis.com/mcp/v1self";
+    };
+    "/${cred}/calendar" = {
+      credential = cred;
+      upstream = "https://calendarmcp.googleapis.com/mcp/v1self";
+    };
+    "/${cred}/docs" = {
+      credential = cred;
+      upstream = "https://docsmcp.googleapis.com/mcp/v1self";
+    };
+    "/${cred}/sheets" = {
+      credential = cred;
+      upstream = "https://sheetsmcp.googleapis.com/mcp/v1self";
+    };
+  };
 in
 {
   # Optional: pin UID/GID to match an external persistent storage volume.
@@ -36,15 +81,21 @@ in
     environmentFile = "${stateDir}/secrets.env";
 
     server = {
-      tokenListen = "127.0.0.1:8091";
+      proxyListen = "0.0.0.0:8090";
       uiListen = "127.0.0.1:8092";
       refreshMarginSecs = 300;
       pendingAuthTtlSecs = 600;
     };
 
+    proxy = {
+      authTokenEnv = "MCP_GATEWAY_TOKEN";
+      connectTimeoutSecs = 10;
+      stripWwwAuthenticate = true;
+    };
+
     ui = {
-      # Public tailnet HTTPS/HTTP URL used to build default OAuth callback URLs
-      # (`{publicBaseUrl}/auth/callback`).
+      # Public tailnet HTTPS URL (e.g. Tailscale Serve forwarding to 127.0.0.1:8092)
+      # used to build default OAuth callback URLs (`{publicBaseUrl}/auth/callback`).
       publicBaseUrl = "https://homelab.example.ts.net";
       title = "Homelab OAuth Broker";
     };
@@ -56,25 +107,10 @@ in
     };
 
     credentials = {
-      # Google Workspace (pre-registered OAuth client with offline refresh).
-      google-work = {
-        type = "oauth_static";
-        authServer = "https://accounts.google.com";
-        clientIdEnv = "GOOGLE_WORK_CLIENT_ID";
-        clientSecretEnv = "GOOGLE_WORK_CLIENT_SECRET";
-        scopes = [
-          "https://www.googleapis.com/auth/drive.readonly"
-          "https://www.googleapis.com/auth/gmail.readonly"
-          "https://www.googleapis.com/auth/calendar.readonly"
-        ];
-        pkce = true;
-        extraAuthParams = {
-          access_type = "offline";
-          prompt = "consent";
-        };
-      };
+      google-personal = mkGoogleCredential "GOOGLE_PERSONAL";
+      google-work = mkGoogleCredential "GOOGLE_WORK";
 
-      # Slack (custom OAuth app with PKCE, no client secret).
+      # Slack (public PKCE client with loopback callback + manual paste in UI).
       slack-work = {
         type = "oauth_static";
         resource = "https://mcp.slack.com/mcp";
@@ -92,17 +128,10 @@ in
       };
     };
 
-    caddy = {
-      enable = true;
-      virtualHost = "http://:8090";
-      authTokenEnv = "GATEWAY_BEARER_TOKEN";
-      environmentFile = "${stateDir}/caddy.env";
-
-      routes = {
-        "/google-work/drive" = {
-          credential = "google-work";
-          upstream = "https://drivemcp.googleapis.com/mcp/v1self";
-        };
+    routes =
+      mkGoogleRoutes "google-personal"
+      // mkGoogleRoutes "google-work"
+      // {
         "/slack-work" = {
           credential = "slack-work";
           upstream = "https://mcp.slack.com/mcp";
@@ -112,18 +141,8 @@ in
           upstream = "https://mcp.notion.com/mcp";
         };
       };
-
-      # Serve the authorization web UI on a dedicated port (proxied over tailnet
-      # HTTPS via Tailscale Serve or reverse proxy). `/token/*` is never exposed.
-      ui = {
-        enable = true;
-        virtualHost = "http://:8093";
-      };
-    };
   };
 
-  networking.firewall.allowedTCPPorts = [
-    8090
-    8093
-  ];
+  # Expose only the authenticated proxy listener; keep the auth UI on 127.0.0.1:8092.
+  networking.firewall.allowedTCPPorts = [ 8090 ];
 }

@@ -2,57 +2,63 @@
 
 [English](README.md) | 日本語
 
-`oauth-broker` は、Caddy（`forward_auth`）などのリバースプロキシと組み合わせて使う独立した OAuth 2.1 トークンブローカーです。
-OAuth 2.1 トークンのライフサイクル管理（ディスカバリ、DCR、PKCE S256、Singleflight による先行リフレッシュ）、`forward_auth` 向けの `Authorization` ヘッダー配布、JavaScript 不使用の運用 UI に専念し、TLS 終端・ルーティング・ストリーミング・インバウンド認証はプロキシ側へ任せます。
+`oauth-broker` は、単一の Rust バイナリで完結する OAuth 2.1 トークンブローカー兼ストリーミング HTTP/SSE リバースプロキシです。
+OAuth 2.1 トークンのライフサイクル管理（ディスカバリ、DCR、PKCE S256、Singleflight リフレッシュ）、定数時間のインバウンド Bearer 認証、最長プレフィックスルーティング、`WWW-Authenticate` 除去、JavaScript 不使用の運用 UI を内蔵し、外部リバースプロキシなしで動作します（TLS 終端は Tailscale などのエッジ層へ任せます）。
 特定プロトコルに依存しない設計のため、HTTP / Bearer 認証を使う任意の上流 API でそのまま利用できます。
 
 ## 実行時のリクエストフロー
 
 ```text
-API / Agent Client                           Operator Browser
-       |                                            |
-       | Bearer <gateway-token>                     | HTTPS (/, /auth/*)
-       v                                            v
-+-------------------------------+            +-------------------------+
-| Caddy Proxy (e.g. :8090)      |            | Caddy UI (e.g. :8093)   |
-+-------------------------------+            +-------------------------+
-   |                       |                            |
-   | 1. forward_auth       | 2. reverse_proxy           | reverse_proxy
-   |    GET /token/{cred}  |    + Authorization         | /, /auth/*
-   |    <- Authorization   |    - WWW-Authenticate      |
-   v                       v                            v
-+---------------------+  +--------------+    +-------------------------+
-| oauth-broker        |  | Upstream API |    | oauth-broker            |
-| token_listen (:8091)|  +--------------+    | ui_listen (:8092)       |
-+---------------------+                      +-------------------------+
+API / Agent Clients                              Operator Browser
+        |                                                |
+        | Bearer <gateway-token>                         | Tailnet / HTTPS
+        v                                                v
++------------------------------------------+   +---------------------------+
+| oauth-broker  proxy_listen (e.g. :8090)  |   | oauth-broker              |
+|  1. Constant-time Bearer auth            |   | ui_listen (e.g. :8092)    |
+|  2. Longest-prefix route match           |   |                           |
+|  3. Singleflight token dispense          |   | Zero-JS HTML UI           |
+|  4. Streaming HTTPS forward              |   |  / , /auth/*              |
+|     (+Authorization, -WWW-Authenticate)  |   |                           |
++------------------------------------------+   +---------------------------+
+        |
+        | Streaming HTTP / SSE + Upstream Bearer
+        v
++------------------------------------------+
+| Upstream APIs                            |
++------------------------------------------+
 ```
 
-1 つの認証情報を複数の上流ルートで共有できます（N:1）。
-トークン配布用と運用 UI 用でリスナーを分離し、`config.toml` はシークレットの生値を含めない読み取り専用ファイルとして扱います。
+どちらのリスナーにも `/token/*` エンドポイントは存在せず、上流トークンは送信 HTTPS リクエストへ直接注入されます。
+1 つの認証情報を複数の上流ルートで共有でき（N:1）、`config.toml` はシークレットの生値を含めない読み取り専用ファイルとして運用します。
 
 ## クイックスタート
 
 Nix flake（`nixos-26.05`）でビルドとテストを行い、`check` / `serve` / `status` の各サブコマンドで運用します。
 
 ```bash
-# リリースビルドとテスト実行
+# リリースバイナリのビルドと全クレートのテスト実行
 nix build
-nix develop --command cargo test
+nix develop --command cargo test --workspace
 
 # 構文・スキーマのみの検証（ビルド時向け）またはシークレットを含めた完全検証
 oauth-broker check --config /etc/oauth-broker/config.toml --syntax-only
 oauth-broker check --config /etc/oauth-broker/config.toml
 
-# 両リスナー（token_listen / ui_listen）を起動
+# 両リスナー（proxy_listen / ui_listen）を起動
 oauth-broker serve --config /etc/oauth-broker/config.toml
 
 # 設定済み認証情報の状態を確認（シークレット値は出力しない）
 oauth-broker status --config /etc/oauth-broker/config.toml
+oauth-broker status --config /etc/oauth-broker/config.toml --json
 ```
 
 最小の `config.toml` 例（シークレットはインライン記述せず `*_env` / `*_file` で参照します）：
 
 ```toml
+[proxy]
+auth_token_env = "GATEWAY_BEARER_TOKEN"
+
 [ui]
 public_base_url = "https://auth.example.com"
 
@@ -66,17 +72,21 @@ type = "oauth_static"
 auth_server = "https://accounts.google.com"
 client_id_env = "GOOGLE_CLIENT_ID"
 client_secret_env = "GOOGLE_CLIENT_SECRET"
-scopes = ["openid", "email"]
+scopes = ["https://www.googleapis.com/auth/drive.readonly"]
+
+[routes."/google/drive"]
+credential = "google"
+upstream = "https://www.googleapis.com/drive/v3"
 ```
 
-NixOS では `oauth-broker.nixosModules.default` をインポートし、`services.oauth-broker` と Caddy 連携を宣言的に構成できます。
+NixOS では `oauth-broker.nixosModules.default` をインポートし、ビルド時検証と systemd ハードニングを備えた `services.oauth-broker` を宣言的に構成できます。
 全オプション・ストレージ方式・NixOS モジュールの詳細は [設定リファレンス](docs/configuration.ja.md) を参照してください。
 
 ## ドキュメント
 
-- [アーキテクチャ・型による保証・セキュリティモデル](docs/architecture.ja.md) — システム不変条件、型レベルの保証、モジュール DAG、プロキシ境界、TCB 監査対象。
-- [設定・ストレージ・NixOS モジュール](docs/configuration.ja.md) — CLI リファレンス、`config.toml` スキーマ、ストレージバックエンド、NixOS / Caddy 設定。
-- [複数プロバイダのデプロイ例](examples/homelab-mcp-gateway.nix) — Google Workspace・Slack・Notion 向けの完全な NixOS + Caddy 構成。
+- [アーキテクチャ・型による保証・セキュリティモデル](docs/architecture.ja.md) — システム不変条件、コンパイル時保証、5 クレート構成の DAG、ネットワーク境界、監査対象 TCB。
+- [設定・ストレージ・NixOS モジュール](docs/configuration.ja.md) — CLI リファレンス、`config.toml` スキーマ、ストレージバックエンド、NixOS モジュール設定。
+- [複数プロバイダのデプロイ例](examples/homelab-mcp-gateway.nix) — Google Workspace・Slack・Notion 向けの完全な NixOS ゲートウェイ構成。
 
 ## ライセンス
 
