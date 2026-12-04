@@ -1,5 +1,7 @@
 # oauth-broker
 
+English | [日本語](README.ja.md)
+
 Standalone OAuth 2.1 token broker daemon designed to pair with a reverse proxy
 such as Caddy (`forward_auth`).
 
