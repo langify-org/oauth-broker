@@ -12,6 +12,7 @@ use oauth_broker::manager::TokenManager;
 use oauth_broker::oauth::ReqwestOAuthClient;
 use oauth_broker::store;
 use oauth_broker::traits::SystemClock;
+use oauth_broker::types::{CredentialHealth, CredentialKind, CredentialStatusView};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -117,11 +118,167 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
                     .map_err(|e| BrokerError::Internal(e.to_string()))?;
                 println!("{rendered}");
             } else {
-                for s in statuses {
-                    println!("{}\t{:?}\t{:?}", s.id, s.kind, s.health);
-                }
+                print!("{}", format_status_table(&statuses));
             }
             Ok(())
         }
+    }
+}
+
+fn format_status_table(statuses: &[CredentialStatusView]) -> String {
+    if statuses.is_empty() {
+        return "No credentials configured.\n".to_owned();
+    }
+
+    let has_any_error = statuses.iter().any(|s| s.last_error.is_some());
+    let mut headers = vec!["CREDENTIAL", "KIND", "STATUS", "EXPIRES (UTC)", "REFRESH"];
+    if has_any_error {
+        headers.push("ERROR");
+    }
+
+    let rows: Vec<Vec<String>> = statuses
+        .iter()
+        .map(|s| {
+            let kind = match s.kind {
+                CredentialKind::Static => "static",
+                CredentialKind::OAuthStatic => "oauth_static",
+                CredentialKind::OAuthDcr => "oauth_dcr",
+            };
+            let status = if s.kind == CredentialKind::Static {
+                "Static"
+            } else {
+                match s.health {
+                    CredentialHealth::Active => "OK",
+                    CredentialHealth::Expiring => "Expiring",
+                    CredentialHealth::Expired => "Expired",
+                    CredentialHealth::NeedsAuth => "Not authorized",
+                    CredentialHealth::Error => "Error",
+                }
+            };
+            let expires = s
+                .expires_at
+                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_else(|| "-".to_owned());
+            let refresh = if s.kind == CredentialKind::Static {
+                "-"
+            } else if s.has_refresh_token {
+                "yes"
+            } else {
+                "no"
+            };
+
+            let mut row = vec![
+                s.id.as_str().to_owned(),
+                kind.to_owned(),
+                status.to_owned(),
+                expires,
+                refresh.to_owned(),
+            ];
+            if has_any_error {
+                row.push(s.last_error.clone().unwrap_or_else(|| "-".to_owned()));
+            }
+            row
+        })
+        .collect();
+
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+
+    let mut out = String::new();
+    append_aligned_row(
+        &mut out,
+        &headers.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+        &widths,
+    );
+    for row in &rows {
+        append_aligned_row(&mut out, row, &widths);
+    }
+    out
+}
+
+fn append_aligned_row(out: &mut String, cells: &[String], widths: &[usize]) {
+    let last_idx = cells.len().saturating_sub(1);
+    for (i, cell) in cells.iter().enumerate() {
+        if i == last_idx {
+            out.push_str(cell);
+        } else {
+            out.push_str(cell);
+            let pad = widths[i].saturating_sub(cell.len()) + 2;
+            for _ in 0..pad {
+                out.push(' ');
+            }
+        }
+    }
+    out.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::DateTime;
+    use oauth_broker::types::CredentialId;
+
+    #[test]
+    fn format_status_table_empty_and_populated() {
+        assert_eq!(format_status_table(&[]), "No credentials configured.\n");
+
+        let views = vec![
+            CredentialStatusView {
+                id: CredentialId::new("google").unwrap(),
+                kind: CredentialKind::OAuthStatic,
+                health: CredentialHealth::Active,
+                has_access_token: true,
+                has_refresh_token: true,
+                has_registered_client: false,
+                expires_at: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+                scopes: vec!["openid".to_owned()],
+                last_error: None,
+                supports_oauth_flow: true,
+                supports_manual_paste: true,
+            },
+            CredentialStatusView {
+                id: CredentialId::new("static-key").unwrap(),
+                kind: CredentialKind::Static,
+                health: CredentialHealth::Active,
+                has_access_token: true,
+                has_refresh_token: false,
+                has_registered_client: false,
+                expires_at: None,
+                scopes: vec![],
+                last_error: None,
+                supports_oauth_flow: false,
+                supports_manual_paste: false,
+            },
+        ];
+
+        let table = format_status_table(&views);
+        assert!(table.contains("CREDENTIAL"));
+        assert!(table.contains("google"));
+        assert!(table.contains("oauth_static"));
+        assert!(table.contains("2023-11-14 22:13:20"));
+        assert!(table.contains("static-key"));
+        assert!(table.contains("Static"));
+        assert!(!table.contains("ERROR"));
+
+        let err_views = vec![CredentialStatusView {
+            id: CredentialId::new("slack").unwrap(),
+            kind: CredentialKind::OAuthDcr,
+            health: CredentialHealth::Error,
+            has_access_token: false,
+            has_refresh_token: false,
+            has_registered_client: true,
+            expires_at: None,
+            scopes: vec![],
+            last_error: Some("invalid_grant: re-auth required".to_owned()),
+            supports_oauth_flow: true,
+            supports_manual_paste: true,
+        }];
+        let err_table = format_status_table(&err_views);
+        assert!(err_table.contains("ERROR"));
+        assert!(err_table.contains("invalid_grant: re-auth required"));
     }
 }

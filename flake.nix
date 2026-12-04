@@ -25,6 +25,118 @@
             mainProgram = "oauth-broker";
           };
         };
+
+      mkNixosModuleCheck =
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          eval = nixpkgs.lib.nixosSystem {
+            inherit system;
+            modules = [
+              self.nixosModules.default
+              {
+                system.stateVersion = "26.05";
+                boot.loader.grub.enable = false;
+                fileSystems."/" = {
+                  device = "/dev/null";
+                  fsType = "ext4";
+                };
+                services.oauth-broker = {
+                  enable = true;
+                  environmentFile = "/var/lib/oauth-broker/secrets.env";
+
+                  ui = {
+                    publicBaseUrl = "https://auth.example.com";
+                    title = "Example Broker";
+                  };
+
+                  storage = {
+                    type = "encrypted_file";
+                    keyFile = "/var/lib/oauth-broker/storage.key";
+                  };
+
+                  credentials = {
+                    static-api = {
+                      type = "static";
+                      tokenEnv = "STATIC_API_TOKEN";
+                      scheme = "Bearer";
+                    };
+                    oauth-provider = {
+                      type = "oauth_static";
+                      authServer = "https://accounts.example.com";
+                      clientIdEnv = "OAUTH_CLIENT_ID";
+                      clientSecretEnv = "OAUTH_CLIENT_SECRET";
+                      scopes = [
+                        "read"
+                        "write"
+                      ];
+                      extraAuthParams = {
+                        access_type = "offline";
+                        prompt = "consent";
+                      };
+                    };
+                    dcr-provider = {
+                      type = "oauth_dcr";
+                      resource = "https://api.example.com/v1";
+                      clientName = "oauth-broker-check";
+                    };
+                  };
+
+                  caddy = {
+                    enable = true;
+                    virtualHost = "http://:8090";
+                    authTokenEnv = "GATEWAY_BEARER_TOKEN";
+                    environmentFile = "/var/lib/oauth-broker/caddy.env";
+
+                    routes = {
+                      "/static" = {
+                        credential = "static-api";
+                        upstream = "https://static.example.com/api";
+                      };
+                      "/oauth/a" = {
+                        credential = "oauth-provider";
+                        upstream = "https://api-a.example.com/v1";
+                      };
+                      "/oauth/b" = {
+                        credential = "oauth-provider";
+                        upstream = "https://api-b.example.com/v2";
+                      };
+                      "/dcr" = {
+                        credential = "dcr-provider";
+                        upstream = "https://api.example.com/v1";
+                      };
+                    };
+
+                    ui = {
+                      enable = true;
+                      virtualHost = "http://:8093";
+                    };
+                  };
+                };
+              }
+            ];
+          };
+          failedAssertions = map (a: a.message) (
+            nixpkgs.lib.filter (a: !a.assertion) eval.config.assertions
+          );
+          configToml = eval.config.environment.etc."oauth-broker/config.toml".source;
+          caddyfile = eval.config.services.caddy.configFile;
+        in
+        assert nixpkgs.lib.assertMsg (failedAssertions == [ ]) (
+          "NixOS module assertions failed:\n" + nixpkgs.lib.concatStringsSep "\n" failedAssertions
+        );
+        pkgs.runCommand "oauth-broker-nixos-module-check" { } ''
+          export HOME="$TMPDIR"
+          export XDG_DATA_HOME="$TMPDIR/data"
+          export XDG_CONFIG_HOME="$TMPDIR/config"
+
+          ${nixpkgs.lib.getExe self.packages.${system}.default} check --config ${configToml} --syntax-only
+          ${pkgs.caddy}/bin/caddy validate --config ${caddyfile} --adapter caddyfile
+
+          mkdir -p "$out"
+          cp ${configToml} "$out/config.toml"
+          cp ${caddyfile} "$out/Caddyfile"
+        '';
     in
     {
       overlays.default = final: _prev: {
@@ -74,6 +186,7 @@
 
       checks = forAllSystems (system: {
         package = self.packages.${system}.default;
+        nixos-module = mkNixosModuleCheck system;
       });
     };
 }
