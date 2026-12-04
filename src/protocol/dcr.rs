@@ -4,12 +4,10 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use crate::error::OAuthError;
-use crate::oauth::discovery::{truncate_utf8, validate_config_http_url};
-use crate::traits::ClientRegistrationRequest;
-use crate::types::{RegisteredClient, SecretString};
+use crate::kernel::{OAuthError, RegisteredClient, SecretString};
 
-const MAX_ERROR_BODY_LEN: usize = 512;
+use super::discovery::{sanitize_error_body, validate_config_http_url};
+use super::ClientRegistrationRequest;
 
 #[derive(Debug, Serialize)]
 struct DcrPayload<'a> {
@@ -63,11 +61,7 @@ pub async fn register_client(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        if joined.is_empty() {
-            None
-        } else {
-            Some(joined)
-        }
+        (!joined.is_empty()).then_some(joined)
     };
 
     let payload = DcrPayload {
@@ -91,13 +85,13 @@ pub async fn register_client(
         .json(&payload)
         .send()
         .await
-        .map_err(|err| OAuthError::from_reqwest("dynamic client registration", err))?;
+        .map_err(|err| OAuthError::transport("dynamic client registration", err.to_string()))?;
 
     let status = resp.status();
     let bytes = resp
         .bytes()
         .await
-        .map_err(|err| OAuthError::from_reqwest("dynamic client registration", err))?;
+        .map_err(|err| OAuthError::transport("dynamic client registration", err.to_string()))?;
 
     if status != StatusCode::OK && status != StatusCode::CREATED {
         if let Ok(err_resp) = serde_json::from_slice::<DcrErrorResponse>(&bytes) {
@@ -113,7 +107,7 @@ pub async fn register_client(
         return Err(OAuthError::Registration(format!(
             "HTTP {}: {}",
             status.as_u16(),
-            truncate_utf8(&bytes, MAX_ERROR_BODY_LEN)
+            sanitize_error_body(&bytes)
         )));
     }
 

@@ -5,14 +5,16 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-use oauth_broker::config::{Config, RawConfig};
-use oauth_broker::error::BrokerError;
-use oauth_broker::http;
-use oauth_broker::manager::TokenManager;
-use oauth_broker::oauth::ReqwestOAuthClient;
-use oauth_broker::store;
-use oauth_broker::traits::SystemClock;
-use oauth_broker::types::{CredentialHealth, CredentialKind, CredentialStatusView};
+use oauth_broker::boundary;
+use oauth_broker::config::{ResolvedConfig, SyntaxCheckedConfig};
+use oauth_broker::dispenser::TokenDispenser;
+use oauth_broker::handshake::AuthController;
+use oauth_broker::kernel::{
+    BrokerError, CredentialHealth, CredentialKind, CredentialLocks, CredentialStatusView,
+    LastErrors, SystemClock,
+};
+use oauth_broker::protocol::ReqwestOAuthClient;
+use oauth_broker::vault;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -79,50 +81,92 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
     match cli.command {
         Command::Check { cfg, syntax_only } => {
             if syntax_only {
-                let raw = RawConfig::from_file(&cfg.config)?;
+                let checked = SyntaxCheckedConfig::from_file(&cfg.config)?;
                 println!(
                     "configuration syntax valid ({} credential(s))",
-                    raw.credentials.len()
+                    checked.credential_count()
                 );
             } else {
-                let resolved = Config::from_file(&cfg.config)?;
+                let resolved = ResolvedConfig::from_file(&cfg.config)?;
                 println!(
                     "configuration valid ({} credential(s))",
-                    resolved.credentials.len()
+                    resolved.credentials().len()
                 );
             }
             Ok(())
         }
         Command::Serve { cfg } => {
-            let config = Arc::new(Config::from_file(&cfg.config)?);
-            let cred_store = store::build_store(&config.storage)?;
-            let oauth_client = Arc::new(ReqwestOAuthClient::new()?);
-            let clock = Arc::new(SystemClock);
-            let manager = Arc::new(TokenManager::new(
-                Arc::clone(&config),
-                cred_store,
-                oauth_client,
-                clock,
-            ));
-            http::serve(config, manager).await
+            let resolved = ResolvedConfig::from_file(&cfg.config)?;
+            serve_resolved(resolved).await
         }
         Command::Status { cfg, json } => {
-            let config = Arc::new(Config::from_file(&cfg.config)?);
-            let cred_store = store::build_store(&config.storage)?;
-            let oauth_client = Arc::new(ReqwestOAuthClient::new()?);
-            let clock = Arc::new(SystemClock);
-            let manager = TokenManager::new(config, cred_store, oauth_client, clock);
-            let statuses = manager.status_all().await?;
-            if json {
-                let rendered = serde_json::to_string_pretty(&statuses)
-                    .map_err(|e| BrokerError::Internal(e.to_string()))?;
-                println!("{rendered}");
-            } else {
-                print!("{}", format_status_table(&statuses));
-            }
-            Ok(())
+            let resolved = ResolvedConfig::from_file(&cfg.config)?;
+            run_status(resolved, json).await
         }
     }
+}
+
+async fn serve_resolved(resolved: ResolvedConfig) -> Result<(), BrokerError> {
+    let (server, ui, storage, credentials) = resolved.into_parts();
+    let store = vault::build_store(&storage)?;
+    let oauth = Arc::new(ReqwestOAuthClient::new()?);
+    let clock = Arc::new(SystemClock);
+    let locks = CredentialLocks::for_ids(credentials.keys().cloned());
+    let last_errors = LastErrors::new();
+    let credentials = Arc::new(credentials);
+
+    let dispenser = Arc::new(TokenDispenser::new(
+        Arc::clone(&credentials),
+        server.refresh_margin,
+        Arc::clone(&store),
+        Arc::clone(&oauth) as Arc<dyn oauth_broker::protocol::OAuthClient>,
+        Arc::clone(&clock) as Arc<dyn oauth_broker::kernel::Clock>,
+        locks.clone(),
+        last_errors.clone(),
+    ));
+
+    let controller = Arc::new(AuthController::new(
+        credentials,
+        server.refresh_margin,
+        server.pending_auth_ttl,
+        store,
+        oauth,
+        clock,
+        locks,
+        last_errors,
+    ));
+
+    boundary::serve(server, ui, dispenser, controller).await
+}
+
+async fn run_status(resolved: ResolvedConfig, json: bool) -> Result<(), BrokerError> {
+    let (server, _ui, storage, credentials) = resolved.into_parts();
+    let store = vault::build_store(&storage)?;
+    let oauth = Arc::new(ReqwestOAuthClient::new()?);
+    let clock = Arc::new(SystemClock);
+    let locks = CredentialLocks::for_ids(credentials.keys().cloned());
+    let last_errors = LastErrors::new();
+
+    let controller = AuthController::new(
+        Arc::new(credentials),
+        server.refresh_margin,
+        server.pending_auth_ttl,
+        store,
+        oauth,
+        clock,
+        locks,
+        last_errors,
+    );
+
+    let statuses = controller.status_all().await?;
+    if json {
+        let rendered = serde_json::to_string_pretty(&statuses)
+            .map_err(|e| BrokerError::Serve(e.to_string()))?;
+        println!("{rendered}");
+    } else {
+        print!("{}", format_status_table(&statuses));
+    }
+    Ok(())
 }
 
 fn format_status_table(statuses: &[CredentialStatusView]) -> String {
@@ -220,7 +264,7 @@ fn append_aligned_row(out: &mut String, cells: &[String], widths: &[usize]) {
 mod tests {
     use super::*;
     use chrono::DateTime;
-    use oauth_broker::types::CredentialId;
+    use oauth_broker::kernel::CredentialId;
 
     #[test]
     fn format_status_table_empty_and_populated() {

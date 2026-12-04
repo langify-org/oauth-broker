@@ -12,10 +12,12 @@ Rust クレート・NixOS モジュールのいずれにも特定のプロトコ
 
 - **Unix 流の関心の分離**：`oauth-broker` は上流向け `Authorization` ヘッダーの発行と更新のみを担い、HTTP プロキシ処理は Caddy の `forward_auth` に委譲します。
 - **認証情報とルートの N:1 マッピング**：単一の認証情報（例：複数スコープを持つ 1 つの Google OAuth 認可）を複数の異なる上流ルートで共有でき、トークンやログインフローを重複させません。
-- **厳格なリスナー分離**：内部トークンエンドポイント（`/token/{cred}`）と運用者向け認可 UI（`/`、`/auth/*`）は別々のソケットにバインドします。UI リスナーには `/token/*` を一切マウントしません。
+- **コンパイル時の権限分離**：内部トークンリスナー（`/token/{cred}`）と運用者向け認可 UI（`/`、`/auth/*`）は別々のソケットにバインドするだけでなく、互いに独立した Rust モジュール（`dispenser` と `handshake`）で分離しているため、UI 側から `/token/*` や生トークンへ到達する経路が構造上存在しません。
 - **読み取り専用の設定ファイル**：`config.toml` は実行時に一切書き換えず、シークレットの生値も持たせません（`*_env` / `*_file` 参照のみ）。そのため `/nix/store` にそのまま生成できます。
 
 ## アーキテクチャ
+
+### 実行時トポロジ
 
 ```text
   API / Agent Clients                          Operator Browser (Tailnet / VPN)
@@ -33,23 +35,75 @@ Rust クレート・NixOS モジュールのいずれにも特定のプロトコ
           |    <- Authorization |    - WWW-Authenticate       |
           v                     v                             v
   +-----------------------+  +-----------------+   +----------------------------+
-  | oauth-broker          |  | Upstream APIs   |   | oauth-broker               |
+  | boundary::token       |  | Upstream APIs   |   | boundary::auth             |
   | token_listen          |  | (Google, Slack, |   | ui_listen                  |
   | 127.0.0.1:8091        |  |  Notion, ...)   |   | 127.0.0.1:8092             |
   | - GET /token/{cred}   |  +-----------------+   | - GET  /                   |
   | - GET /_healthz       |                        | - POST /auth/start/{cred}  |
   +-----------+-----------+                        | - GET  /auth/callback      |
               |                                    | - POST /auth/paste/{cred}  |
-              +----------------+-------------------+ - POST /auth/revoke/{cred} |
-                               |                   | - GET  /_healthz           |
-                               v                   +----------------------------+
-                   +-----------------------+
-                   | TokenManager          |
-                   | - Singleflight Mutex  |
-                   | - PendingAuth (PKCE)  |
-                   | - CredentialStore     |
-                   |   (AEAD / file / mem) |
-                   +-----------------------+
+              v                                    | - POST /auth/revoke/{cred} |
+  +-----------------------+                        | - GET  /_healthz           |
+  | TokenDispenser        |                        +-------------+--------------+
+  | (dispense only)       |                                      |
+  +-----------+-----------+                                      v
+              |                                    +----------------------------+
+              |                                    | AuthController             |
+              |                                    | (handshake & status only)  |
+              |                                    +-------------+--------------+
+              |                                                  |
+              +------------------------+-------------------------+
+                                       v
+               +-----------------------------------------------+
+               | Shared kernel/vault/protocol primitives       |
+               | - CredentialStore (AEAD / file / memory)      |
+               | - OAuthClient (RFC 9728 / 8414 / 7591 / 2.1)  |
+               | - CredentialLocks & LastErrors (secret-free)  |
+               +-----------------------------------------------+
+```
+
+### 証明木（Curry-Howard）モジュール構造
+
+本クレートは厳格な単方向依存 DAG として構成されており、モジュール境界・非公開コンストラクタ・アフィン型によってシステム命題 `P = (L1 ∧ L2 ∧ L3) ∧ (S1 ∧ S2 ∧ S3)` をコンパイル時に強制します。
+
+```text
+                    kernel
+                 /    |     \
+              vault protocol  config
+                 \   / \   /
+            dispenser   handshake        <- 相互に独立
+                |           |
+         boundary/token  boundary/auth   <- コンパイル時 S2 分離
+                 \         /
+                   main.rs               <- 唯一の合成ルート
+```
+
+| 命題 | 保証内容 | コンパイル時の証人 / 強制機構 |
+|---|---|---|
+| **L1** | 認証情報仕様の妥当性 | `CredentialSpec`・`OAuthClientMode`・`DiscoveryMode`（`Explicit` / `Issuer` / `Resource`）により、エンドポイント欠落や半端な指定を型レベルで表現不能にしています。`StaticSpec::new` は起動時に HTTP ヘッダー値を事前検証します。 |
+| **L2** | OAuth 2.1 ライフサイクルと鮮度判定 | `TokenSet::evaluate` / `RefreshDecision` が `Fresh` / `NeedsRefresh` / `ExpiredUnrefreshable` を判定し、リフレッシュトークン（`&SecretString`）を証人として運びます。`protocol` が RFC 9728・RFC 8414・RFC 7591・PKCE S256・RFC 8707 を実装します。 |
+| **L3** | Singleflight リフレッシュ | `dispenser::singleflight::SingleflightRefresher` 内の非公開 `RefreshPermit<'a>`（`CredentialLocks` ベース）が上流 `refresh_token` 呼び出しの唯一経路となり、ロック後のストア再読み込み（ダブルチェック）と RFC 6749 §6 に従う空スコープ更新を強制します。 |
+| **S1** | シークレット非漏洩 | `SecretString` は `Debug`・`Display`・`Serialize` を一切実装せず、`TokenSet`・`RegisteredClient`・`StoredRecord` も `Serialize`/`Deserialize` を持ちません（永続化は `vault/codec.rs` の非公開ゼロ化 DTO のみ）。`AuthorizedHeader` は `kernel` 内部でのみ生成可能な `sensitive` 付き `HeaderValue` を包み、`CredentialStatusView` は構造上シークレットを含みません。 |
+| **S2** | 権限分離と CSRF / 状態安全性 | `boundary::token` は `kernel` + `dispenser`（`TokenDispenser::dispense`）のみをインポートし、`boundary::auth` は `kernel` + `handshake`（`AuthorizedHeader` も `SecretString` も返さない `AuthController`）のみをインポートします。すべての UI `POST` ハンドラは非公開エクストラクタ `SameOriginPost`（`Sec-Fetch-Site` 検証）を必須とし、`PendingAuth` / `VerifiedHandshake` は `!Clone`/`!Copy` のアフィン型としてトークン交換時にムーブ消費されます。 |
+| **S3** | 段階的設定検証と認証付き永続化 | 非公開フィールドによる 3 段階パイプライン `RawConfig -> SyntaxCheckedConfig -> ResolvedConfig` により、ビルド時の `--syntax-only` 検証と実行時シークレット解決を分離します（`serve` は解決済み `kernel` 仕様のみを受理）。`vault/aead.rs` は `seal`・`unseal` 双方で `&CredentialId` の AAD 束縛を必須とし、`0600`/`0700` のアトミック書き込みで保存します。 |
+
+### ディレクトリ構成
+
+```text
+src/
+├── kernel/          # 純粋ドメイン型、SecretString/AuthorizedHeader、DiscoveryMode、エラー型、Clock
+├── config/          # 3 段階パイプライン: raw.rs -> checked.rs -> resolved.rs（+ secret_ref.rs）
+├── vault/           # CredentialStore トレイト、非公開ゼロ化 codec.rs、memory.rs、file.rs、aead.rs
+├── protocol/        # OAuthClient トレイト/DTO（mod.rs）、client.rs、discovery.rs、dcr.rs、pkce.rs、auth_url.rs
+├── dispenser/       # TokenDispenser（dispense 専用）+ 非公開 RefreshPermit の singleflight.rs
+├── handshake/       # AuthController（start/complete/paste/revoke/status）、アフィン pending.rs、resolve.rs
+├── boundary/
+│   ├── mod.rs       # デュアルリスナー起動と SIGINT/SIGTERM グレースフルシャットダウン
+│   ├── token.rs     # 内部 /token/{cred} ルーター（kernel + dispenser のみ依存）
+│   └── auth/        # Zero-JS HTML UI ルーター（mod.rs）、SameOriginPost（csrf.rs）、maud ビュー（views.rs）
+├── lib.rs
+└── main.rs          # CLI（serve / check / status）および唯一の合成ルート
+tests/               # 各レイヤーごとの結合テスト: kernel, config, vault, protocol, dispenser, handshake, boundary
 ```
 
 ## クイックスタートと CLI
@@ -212,13 +266,13 @@ client_name = "oauth-broker"                  # 任意（デフォルト: "oauth
 
 ## セキュリティモデル
 
-- **シークレットのマスクとゼロ化**：`SecretString` と `EncryptionKey` は `Debug` / `Display` 出力時に常に `[REDACTED]` として表示され、ドロップ時にメモリをゼロ化します。`SecretString` にはデフォルトの `serde::Serialize` を意図的に実装せず、永続化には `src/store.rs` 内の非公開ゼロ化 DTO を使用します。`CredentialStatusView` は構造上シークレットを含みません。
-- **設定ファイルおよび Nix ストアへのシークレット非混入**：`config.toml` にはトークン、クライアントシークレット、暗号鍵のインラインフィールドが存在せず、すべてのシークレット参照は実行時の環境変数またはファイルから解決されます。
-- **保存時の認証付き暗号化**：`encrypted_file` は ChaCha20-Poly1305 を使用し、書き込みごとに CSPRNG で新規 96-bit ナンスを生成するとともに AAD を認証情報 ID に束縛します。そのため、改ざん・誤った鍵・別 ID へのファイル名変更はいずれも復号エラーとして検出されます。
-- **`0600` でのアトミックな永続化**：同一ディレクトリ内に `O_EXCL`（`create_new`）かつモード `0600` でランダム名の一時ファイルを作成して書き込み、`fsync` したうえで `0700` ディレクトリ内へアトミックにリネームします。
-- **Singleflight リフレッシュ**：認証情報ごとの非同期ミューテックスとダブルチェックによるストア再読み込みにより、並列の `/token/{cred}` リクエストが発生しても上流へのリフレッシュは最大 1 回に抑え、ローテーション型リフレッシュトークンの競合を防ぎます。
-- **OAuth フローの堅牢化**：デフォルトで PKCE S256 を有効化し、厳格な TTL 付きのワンタイム CSPRNG CSRF `state`、`maud` によるコンパイル時自動エスケープ付きの JavaScript 不使用 HTML UI、およびトークン応答への `Cache-Control: no-store` を適用しています。
-- **プロキシ分離**：`/token/*` は `ui_listen` 上で一切提供せず、Caddy の仮想ホスト上でも明示的にブロック（`404`）します。上流の `WWW-Authenticate` ヘッダーは除去（`header_down -WWW-Authenticate`）し、上流トークン失効時に下流クライアントが競合する OAuth フローを開始してしまうのを防ぎます。Caddy でのインバウンド Bearer 検証はリクエスト時に `{env.<VAR>}` を評価し、環境変数が未設定または空の場合はフェイルクローズ（`401`）します。
+- **シークレットの非漏洩とゼロ化（S1）**：`SecretString` は `Debug`・`Display`・`serde::Serialize` を意図的に実装せず、ドロップ時にメモリをゼロ化します。`EncryptionKey` と `AuthorizedHeader` は `Debug` を `[REDACTED]` にマスクし、`Display` / `Serialize` を持たず、HTTP ヘッダー値に `sensitive` フラグを設定します。`TokenSet`・`RegisteredClient`・`StoredRecord` は `Serialize` を一切持たず、永続化には `src/vault/codec.rs` 内の非公開ゼロ化 DTO のみを使用します。`CredentialStatusView` は構造上シークレット型を含みません。
+- **設定ファイルおよび Nix ストアへのシークレット非混入（S3）**：`config.toml` にはトークン、クライアントシークレット、暗号鍵のインラインフィールドが存在せず、`RawConfig -> SyntaxCheckedConfig -> ResolvedConfig` によりビルド時検証は実行時シークレットに触れず、`serve` は完全解決済み仕様のみを受理します。
+- **保存時の認証付き暗号化（S3）**：`encrypted_file`（`src/vault/aead.rs`）は ChaCha20-Poly1305 を使用し、書き込みごとに CSPRNG で新規 96-bit ナンスを生成するとともに `CredentialId` への AAD 束縛を必須とします。そのため、改ざん・誤った鍵・別 ID へのファイル名変更はいずれも復号エラーとして検出されます。
+- **`0600` でのアトミックな永続化**：`src/vault/file.rs` は同一ディレクトリ内に `O_EXCL`（`create_new`）かつモード `0600` でランダム名の一時ファイルを作成して書き込み、`fsync` したうえで `0700` ディレクトリ内へアトミックにリネームします。
+- **Singleflight リフレッシュ（L3）**：認証情報ごとの共有 `CredentialLocks` 上に構築された `RefreshPermit<'a>` とダブルチェックによるストア再読み込みにより、並列の `/token/{cred}` リクエストが発生しても上流へのリフレッシュは最大 1 回に抑え、再認可・失効処理との競合を防ぎます。
+- **OAuth フローと UI の堅牢化（S2）**：デフォルトで PKCE S256 を有効化し、`!Clone`/`!Copy` な `PendingAuth` / `VerifiedHandshake` による厳格な TTL 付きワンタイム CSPRNG CSRF `state`、すべての状態変更 UI `POST` ルートでの `SameOriginPost`（`Sec-Fetch-Site`）検証、ハードニング済み CSP（`default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'`）付きの JavaScript 不使用 `maud` HTML UI、およびトークン応答への `Cache-Control: no-store` を適用しています。
+- **プロキシ分離（S2）**：`boundary::auth` は `dispenser` をインポートできないため `ui_listen` 上に `/token/*` が構造上存在せず、Caddy の仮想ホスト上でも `/token/*` を明示的にブロック（`404`）します。上流の `WWW-Authenticate` ヘッダーは除去（`header_down -WWW-Authenticate`）し、`boundary::token` も `401`/`503` 応答に `WWW-Authenticate` を一切付与しません。Caddy でのインバウンド Bearer 検証はリクエスト時に `{env.<VAR>}` を評価し、環境変数が未設定または空の場合はフェイルクローズ（`401`）します。
 
 ## ライセンス
 

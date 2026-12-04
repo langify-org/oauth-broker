@@ -2,8 +2,12 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::types::CredentialId;
+pub use super::id::InvalidCredentialId;
+pub use super::secret::InvalidAuthHeader;
 
+use super::id::CredentialId;
+
+/// Errors raised while parsing, syntax-checking, or resolving `config.toml`.
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read config file {path}: {source}")]
@@ -14,10 +18,10 @@ pub enum ConfigError {
     },
 
     #[error("failed to parse config TOML: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(String),
 
-    #[error("invalid credential id '{value}': {reason}")]
-    InvalidCredentialId { value: String, reason: String },
+    #[error(transparent)]
+    InvalidCredentialId(#[from] InvalidCredentialId),
 
     #[error("missing environment variable '{var}' required by {field}")]
     MissingEnvVar { field: String, var: String },
@@ -47,8 +51,16 @@ pub enum ConfigError {
 
     #[error("invalid encryption key for {field}: {message}")]
     InvalidEncryptionKey { field: String, message: String },
+
+    #[error("invalid authorization header for {field}: {source}")]
+    InvalidAuthHeader {
+        field: String,
+        #[source]
+        source: InvalidAuthHeader,
+    },
 }
 
+/// Errors raised by `vault` storage backends.
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("store I/O error{}: {source}", path.as_ref().map(|p| format!(" ({})", p.display())).unwrap_or_default())]
@@ -59,7 +71,7 @@ pub enum StoreError {
     },
 
     #[error("store serialization error: {0}")]
-    Serialization(#[from] serde_json::Error),
+    Serialization(String),
 
     #[error("encryption error: {0}")]
     Encryption(String),
@@ -77,6 +89,7 @@ pub enum StoreError {
     Backend(String),
 }
 
+/// Errors raised by outbound OAuth 2.1 / RFC 9728 / RFC 8414 / RFC 7591 calls.
 #[derive(Debug, Error)]
 pub enum OAuthError {
     #[error("HTTP transport error during {context}: {message}")]
@@ -115,25 +128,17 @@ pub enum OAuthError {
 }
 
 impl OAuthError {
-    pub fn from_reqwest(context: impl Into<String>, err: reqwest::Error) -> Self {
+    pub fn transport(context: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Transport {
             context: context.into(),
-            message: err.to_string(),
+            message: message.into(),
         }
     }
 }
 
+/// Exact failure domain of `TokenDispenser::dispense` (consumed by `boundary::token`).
 #[derive(Debug, Error)]
-pub enum BrokerError {
-    #[error(transparent)]
-    Config(#[from] ConfigError),
-
-    #[error(transparent)]
-    Store(#[from] StoreError),
-
-    #[error(transparent)]
-    OAuth(#[from] OAuthError),
-
+pub enum DispenseError {
     #[error("unknown credential '{0}'")]
     UnknownCredential(CredentialId),
 
@@ -149,8 +154,25 @@ pub enum BrokerError {
         reason: String,
     },
 
-    #[error("invalid or expired authorization state: {0}")]
-    InvalidAuthState(String),
+    #[error(transparent)]
+    OAuth(#[from] OAuthError),
+
+    #[error(transparent)]
+    Store(#[from] StoreError),
+
+    #[error("credential '{credential}' produced an invalid authorization header: {source}")]
+    InvalidHeader {
+        credential: CredentialId,
+        #[source]
+        source: InvalidAuthHeader,
+    },
+}
+
+/// Exact failure domain of `AuthController` (consumed by `boundary::auth` and CLI `status`).
+#[derive(Debug, Error)]
+pub enum HandshakeError {
+    #[error("unknown credential '{0}'")]
+    UnknownCredential(CredentialId),
 
     #[error("operation unsupported for credential '{credential}': {message}")]
     UnsupportedOperation {
@@ -158,9 +180,37 @@ pub enum BrokerError {
         message: String,
     },
 
+    #[error("invalid or expired authorization state: {0}")]
+    InvalidAuthState(String),
+
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
-    #[error("internal broker error: {0}")]
-    Internal(String),
+    #[error(transparent)]
+    OAuth(#[from] OAuthError),
+
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Top-level composition-root error used by `boundary::serve` and `main.rs`.
+#[derive(Debug, Error)]
+pub enum BrokerError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+
+    #[error(transparent)]
+    Store(#[from] StoreError),
+
+    #[error(transparent)]
+    OAuth(#[from] OAuthError),
+
+    #[error(transparent)]
+    Dispense(#[from] DispenseError),
+
+    #[error(transparent)]
+    Handshake(#[from] HandshakeError),
+
+    #[error("server error: {0}")]
+    Serve(String),
 }

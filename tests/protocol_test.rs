@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
@@ -13,14 +13,15 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use url::Url;
 
-use crate::error::OAuthError;
-use crate::oauth::{
-    build_authorization_url, pkce_s256_challenge, AuthorizationUrlParams, ReqwestOAuthClient,
+use oauth_broker::kernel::{DiscoveryMode, OAuthError, SecretString, RESERVED_AUTH_PARAMS};
+use oauth_broker::protocol::discovery::{
+    auth_server_discovery_urls, protected_resource_discovery_urls,
 };
-use crate::traits::{
-    ClientRegistrationRequest, OAuthProviderClient, TokenExchangeRequest, TokenRefreshRequest,
+use oauth_broker::protocol::{
+    build_authorization_url, discover_metadata, generate_pkce_verifier, generate_state,
+    pkce_s256_challenge, AuthorizationUrlParams, ClientRegistrationRequest, OAuthClient,
+    ReqwestOAuthClient, TokenExchangeRequest, TokenRefreshRequest,
 };
-use crate::types::SecretString;
 
 struct MockServer {
     base_url: Url,
@@ -58,7 +59,133 @@ fn parse_form_body(body: &str) -> HashMap<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// RFC 9728 Protected Resource Metadata discovery tests
+// PKCE & CSPRNG tests (RFC 7636)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pkce_s256_matches_rfc7636_appendix_b_vector() {
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    assert_eq!(pkce_s256_challenge(verifier), expected);
+}
+
+#[test]
+fn generated_verifier_satisfies_rfc7636_constraints() {
+    let mut seen = HashSet::new();
+    for _ in 0..16 {
+        let verifier = generate_pkce_verifier();
+        let raw = verifier.expose_secret();
+        assert!((43..=128).contains(&raw.len()));
+        assert!(raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')));
+        assert!(seen.insert(raw.to_owned()));
+    }
+}
+
+#[test]
+fn generated_state_is_url_safe_and_unique() {
+    let mut seen = HashSet::new();
+    for _ in 0..16 {
+        let state = generate_state();
+        assert_eq!(state.len(), 43);
+        assert!(state
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')));
+        assert!(seen.insert(state));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure discovery URL construction tests (RFC 9728 §3.1, RFC 8414, OIDC 1.0)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn protected_resource_urls_path_scoped_and_root_fallback() {
+    let resource = Url::parse("https://drive.googleapis.com/api/v1self?alt=json#frag").unwrap();
+    let urls = protected_resource_discovery_urls(&resource).unwrap();
+    assert_eq!(
+        urls,
+        vec![
+            Url::parse(
+                "https://drive.googleapis.com/.well-known/oauth-protected-resource/api/v1self?alt=json"
+            )
+            .unwrap(),
+            Url::parse("https://drive.googleapis.com/.well-known/oauth-protected-resource")
+                .unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn protected_resource_urls_root_only_when_no_path() {
+    for raw in ["https://api.slack.com", "https://api.slack.com/"] {
+        let resource = Url::parse(raw).unwrap();
+        let urls = protected_resource_discovery_urls(&resource).unwrap();
+        assert_eq!(
+            urls,
+            vec![Url::parse("https://api.slack.com/.well-known/oauth-protected-resource").unwrap()]
+        );
+    }
+}
+
+#[test]
+fn auth_server_urls_normalize_trailing_slash_on_root_issuer() {
+    for raw in [
+        "https://accounts.google.com",
+        "https://accounts.google.com/",
+    ] {
+        let issuer = Url::parse(raw).unwrap();
+        let urls = auth_server_discovery_urls(&issuer).unwrap();
+        assert_eq!(
+            urls,
+            vec![
+                Url::parse("https://accounts.google.com/.well-known/oauth-authorization-server")
+                    .unwrap(),
+                Url::parse("https://accounts.google.com/.well-known/openid-configuration").unwrap(),
+            ]
+        );
+    }
+}
+
+#[test]
+fn auth_server_urls_include_rfc8414_and_oidc_fallbacks_for_path_issuer() {
+    let issuer = Url::parse("https://auth.example.com/realms/main/").unwrap();
+    let urls = auth_server_discovery_urls(&issuer).unwrap();
+    assert_eq!(
+        urls,
+        vec![
+            Url::parse(
+                "https://auth.example.com/.well-known/oauth-authorization-server/realms/main"
+            )
+            .unwrap(),
+            Url::parse("https://auth.example.com/.well-known/openid-configuration/realms/main")
+                .unwrap(),
+            Url::parse("https://auth.example.com/realms/main/.well-known/openid-configuration")
+                .unwrap(),
+            Url::parse(
+                "https://auth.example.com/realms/main/.well-known/oauth-authorization-server"
+            )
+            .unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn discovery_url_builders_reject_non_http_schemes() {
+    let ftp = Url::parse("ftp://files.example.com/resource").unwrap();
+    assert!(matches!(
+        protected_resource_discovery_urls(&ftp),
+        Err(OAuthError::Configuration(_))
+    ));
+    assert!(matches!(
+        auth_server_discovery_urls(&ftp),
+        Err(OAuthError::Configuration(_))
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9728 Protected Resource Metadata HTTP discovery tests
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -190,7 +317,7 @@ async fn discover_protected_resource_returns_discovery_error_when_all_404() {
 }
 
 // ---------------------------------------------------------------------------
-// RFC 8414 & OIDC Authorization Server Metadata discovery tests
+// RFC 8414 & OIDC Authorization Server Metadata HTTP discovery tests
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -227,7 +354,6 @@ async fn discover_auth_server_falls_back_to_oidc_and_normalizes_trailing_slash()
     let server = MockServer::start(app).await;
     let client = ReqwestOAuthClient::new().unwrap();
 
-    // Note the trailing slash on the issuer URL (as returned by some providers).
     let issuer_with_slash = Url::parse(&format!(
         "{}/",
         server.base_url.as_str().trim_end_matches('/')
@@ -352,6 +478,119 @@ async fn discover_auth_server_rejects_missing_or_empty_required_endpoints() {
 }
 
 // ---------------------------------------------------------------------------
+// Shared discover_metadata dispatch tests (Explicit / Issuer / Resource)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn discover_metadata_resolves_explicit_issuer_and_resource_modes() {
+    // 1. Explicit mode needs no HTTP calls
+    let client = ReqwestOAuthClient::new().unwrap();
+    let explicit = discover_metadata(
+        &client,
+        &DiscoveryMode::Explicit {
+            authorization_endpoint: Url::parse("https://auth.example.com/authorize").unwrap(),
+            token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
+            resource: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        explicit.authorization_endpoint.as_str(),
+        "https://auth.example.com/authorize"
+    );
+    assert_eq!(
+        explicit.token_endpoint.as_str(),
+        "https://auth.example.com/token"
+    );
+
+    // 2. Resource mode chains RFC 9728 -> RFC 8414
+    let auth_app = Router::new().route(
+        "/.well-known/oauth-authorization-server",
+        get(|| async {
+            Json(json!({
+                "issuer": "https://idp.example.com",
+                "authorization_endpoint": "https://idp.example.com/authorize",
+                "token_endpoint": "https://idp.example.com/token",
+                "registration_endpoint": "https://idp.example.com/register"
+            }))
+        }),
+    );
+    let auth_server = MockServer::start(auth_app).await;
+    let idp_url = auth_server.base_url.to_string();
+
+    let resource_app = Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource/v1",
+            get(move || {
+                let idp = idp_url.clone();
+                async move {
+                    Json(json!({
+                        "resource": "https://api.example.com/v1",
+                        "authorization_servers": [idp]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/empty",
+            get(|| async {
+                Json(json!({
+                    "resource": "https://api.example.com/empty",
+                    "authorization_servers": []
+                }))
+            }),
+        );
+    let resource_server = MockServer::start(resource_app).await;
+
+    let chained = discover_metadata(
+        &client,
+        &DiscoveryMode::Resource {
+            resource: resource_server.url("/v1"),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        chained.authorization_endpoint.as_str(),
+        "https://idp.example.com/authorize"
+    );
+    assert_eq!(
+        chained.registration_endpoint.unwrap().as_str(),
+        "https://idp.example.com/register"
+    );
+
+    // 3. Issuer mode queries auth server directly
+    let from_issuer = discover_metadata(
+        &client,
+        &DiscoveryMode::Issuer {
+            auth_server: auth_server.base_url.clone(),
+            resource: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        from_issuer.token_endpoint.as_str(),
+        "https://idp.example.com/token"
+    );
+
+    // 4. Resource mode errors when PRM has empty authorization_servers
+    let err = discover_metadata(
+        &client,
+        &DiscoveryMode::Resource {
+            resource: resource_server.url("/empty"),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, OAuthError::Discovery(_)),
+        "expected Discovery error, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // RFC 7591 Dynamic Client Registration tests
 // ---------------------------------------------------------------------------
 
@@ -413,6 +652,17 @@ async fn register_client_handles_public_and_confidential_responses() {
                         "error_description": "redirect_uri must use HTTPS"
                     })),
                 )
+            }),
+        )
+        .route(
+            "/register/malformed-with-secret",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"client_secret":"dcr-secret-must-not-leak"}"#,
+                )
+                    .into_response()
             }),
         )
         .with_state(bodies_clone);
@@ -498,6 +748,23 @@ async fn register_client_handles_public_and_confidential_responses() {
         }
         other => panic!("expected OAuthError::Registration, got {other:?}"),
     }
+
+    // 5. Parse failure on 201 never leaks client_secret in error message
+    let err_parse = client
+        .register_client(&ClientRegistrationRequest {
+            registration_endpoint: server.url("/register/malformed-with-secret"),
+            redirect_uri: Url::parse("https://broker.example.ts.net/auth/callback").unwrap(),
+            client_name: "oauth-broker".to_owned(),
+            scopes: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err_parse, OAuthError::InvalidResponse(_)));
+    let rendered = format!("{err_parse} / {err_parse:?}");
+    assert!(
+        !rendered.contains("dcr-secret-must-not-leak"),
+        "DCR parse error leaked client_secret: {rendered}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -514,8 +781,12 @@ fn build_authorization_url_sets_pkce_s256_scopes_resource_and_extra_params() {
         "https://www.googleapis.com/auth/drive.readonly".to_owned(),
     ];
     let mut extra = BTreeMap::new();
-    extra.insert("access_type".to_owned(), "offline".to_owned());
     extra.insert("prompt".to_owned(), "consent".to_owned());
+    extra.insert("access_type".to_owned(), "offline".to_owned());
+    extra.insert(
+        "resource".to_owned(),
+        "https://ignored-duplicate.example".to_owned(),
+    );
 
     let built = build_authorization_url(&AuthorizationUrlParams {
         authorization_endpoint: &auth_endpoint,
@@ -531,11 +802,26 @@ fn build_authorization_url_sets_pkce_s256_scopes_resource_and_extra_params() {
 
     let verifier = built
         .pkce_verifier
+        .as_ref()
         .expect("PKCE verifier must be returned when pkce=true");
     let expected_challenge = pkce_s256_challenge(verifier.expose_secret());
 
-    let params: HashMap<String, String> = built.url.query_pairs().into_owned().collect();
-    assert_eq!(params.get("hl").map(String::as_str), Some("en"));
+    let debug_str = format!("{built:?}");
+    assert!(
+        !debug_str.contains(verifier.expose_secret()),
+        "BuiltAuthorizationUrl Debug must redact pkce_verifier"
+    );
+
+    let pairs: Vec<(String, String)> = built.url.query_pairs().into_owned().collect();
+    // Existing query param preserved first; extra_auth_params in deterministic BTreeMap order
+    assert_eq!(pairs[0], ("hl".to_owned(), "en".to_owned()));
+    let access_type_pos = pairs.iter().position(|(k, _)| k == "access_type").unwrap();
+    let prompt_pos = pairs.iter().position(|(k, _)| k == "prompt").unwrap();
+    assert!(access_type_pos < prompt_pos);
+    // Explicit resource is not duplicated by extra_auth_params["resource"]
+    assert_eq!(pairs.iter().filter(|(k, _)| k == "resource").count(), 1);
+
+    let params: HashMap<String, String> = pairs.into_iter().collect();
     assert_eq!(
         params.get("response_type").map(String::as_str),
         Some("code")
@@ -600,20 +886,52 @@ fn build_authorization_url_without_pkce_and_rejects_reserved_extra_params() {
     assert!(!params.contains_key("scope"));
     assert!(!params.contains_key("resource"));
 
-    let mut bad_extra = BTreeMap::new();
-    bad_extra.insert("state".to_owned(), "attacker-state".to_owned());
-    let err = build_authorization_url(&AuthorizationUrlParams {
-        authorization_endpoint: &auth_endpoint,
-        client_id: "cid-1",
-        redirect_uri: &redirect_uri,
-        scopes: &[],
-        state: "state-1",
-        pkce: true,
-        resource: None,
-        extra_auth_params: &bad_extra,
-    })
-    .unwrap_err();
-    assert!(matches!(err, OAuthError::Configuration(_)));
+    for &reserved in RESERVED_AUTH_PARAMS {
+        let mut bad_extra = BTreeMap::new();
+        bad_extra.insert(reserved.to_owned(), "override".to_owned());
+        let err = build_authorization_url(&AuthorizationUrlParams {
+            authorization_endpoint: &auth_endpoint,
+            client_id: "cid-1",
+            redirect_uri: &redirect_uri,
+            scopes: &[],
+            state: "state-1",
+            pkce: true,
+            resource: None,
+            extra_auth_params: &bad_extra,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, OAuthError::Configuration(_)),
+            "reserved param '{reserved}' should be rejected, got {err:?}"
+        );
+    }
+
+    for whitespace_key in [
+        "",
+        "   ",
+        " state ",
+        " resource ",
+        "prompt ",
+        " access_type",
+    ] {
+        let mut bad_extra = BTreeMap::new();
+        bad_extra.insert(whitespace_key.to_owned(), "val".to_owned());
+        let err = build_authorization_url(&AuthorizationUrlParams {
+            authorization_endpoint: &auth_endpoint,
+            client_id: "cid-1",
+            redirect_uri: &redirect_uri,
+            scopes: &[],
+            state: "state-1",
+            pkce: true,
+            resource: None,
+            extra_auth_params: &bad_extra,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, OAuthError::Configuration(_)),
+            "non-canonical key '{whitespace_key}' should be rejected, got {err:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -809,6 +1127,41 @@ async fn token_endpoint_does_not_follow_redirects_to_prevent_credential_leak() {
     );
 }
 
+#[tokio::test]
+async fn token_response_rejects_invalid_token_type_scheme() {
+    let app = Router::new().route(
+        "/token",
+        post(|| async {
+            Json(json!({
+                "access_token": "acc-1",
+                "token_type": "Bearer\r\nX-Injected: yes",
+                "expires_in": 3600
+            }))
+        }),
+    );
+
+    let server = MockServer::start(app).await;
+    let client = ReqwestOAuthClient::new().unwrap();
+
+    let err = client
+        .exchange_code(&TokenExchangeRequest {
+            token_endpoint: server.url("/token"),
+            client_id: "cid".to_owned(),
+            client_secret: None,
+            code: SecretString::new("code"),
+            redirect_uri: Url::parse("https://broker.example.ts.net/auth/callback").unwrap(),
+            pkce_verifier: None,
+            resource: None,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, OAuthError::InvalidResponse(_)),
+        "expected InvalidResponse, got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // refresh_token tests (non-rotated, rotated, invalid_grant, secret safety)
 // ---------------------------------------------------------------------------
@@ -841,7 +1194,6 @@ async fn refresh_token_without_rotation_preserves_none_refresh_token() {
                 Some("https://drive.googleapis.com/api/v1self")
             );
 
-            // Google typically omits refresh_token on refresh responses
             Json(json!({
                 "access_token": "ya29.fresh-access",
                 "token_type": "Bearer",
@@ -890,6 +1242,7 @@ async fn refresh_token_with_rotation_returns_new_refresh_token_for_public_client
                 form.get("refresh_token").map(String::as_str),
                 Some("rt-old")
             );
+            // RFC 6749 §6: omit `scope` completely when req.scopes is empty
             assert!(!form.contains_key("scope"));
 
             Json(json!({
@@ -940,6 +1293,17 @@ async fn refresh_token_maps_invalid_grant_and_other_oauth_errors() {
             }),
         )
         .route(
+            "/token/invalid-grant-plain",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    r#"{"error":"invalid_grant","error_description":"revoked via plain"}"#,
+                )
+                    .into_response()
+            }),
+        )
+        .route(
             "/token/invalid-client",
             post(|| async {
                 (
@@ -954,11 +1318,21 @@ async fn refresh_token_maps_invalid_grant_and_other_oauth_errors() {
         .route(
             "/token/malformed-with-secret",
             post(|| async {
-                // Missing required token_type field, but includes a sensitive access_token!
                 (
                     StatusCode::OK,
                     [(header::CONTENT_TYPE, "application/json")],
                     r#"{"access_token":"ultra-secret-must-not-leak"}"#,
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/token/server-error-with-secret",
+            post(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    "upstream failed: access_token=leaked-on-500",
                 )
                     .into_response()
             }),
@@ -967,7 +1341,7 @@ async fn refresh_token_maps_invalid_grant_and_other_oauth_errors() {
     let server = MockServer::start(app).await;
     let client = ReqwestOAuthClient::new().unwrap();
 
-    // 1. invalid_grant -> OAuthError::InvalidGrant
+    // 1. invalid_grant (JSON) -> OAuthError::InvalidGrant
     let err = client
         .refresh_token(&TokenRefreshRequest {
             token_endpoint: server.url("/token/invalid-grant"),
@@ -990,7 +1364,24 @@ async fn refresh_token_maps_invalid_grant_and_other_oauth_errors() {
         other => panic!("expected OAuthError::InvalidGrant, got {other:?}"),
     }
 
-    // 2. Other OAuth error -> OAuthError::TokenRefresh
+    // 2. invalid_grant with text/plain Content-Type fallback -> OAuthError::InvalidGrant
+    let err_plain = client
+        .refresh_token(&TokenRefreshRequest {
+            token_endpoint: server.url("/token/invalid-grant-plain"),
+            client_id: "cid".to_owned(),
+            client_secret: None,
+            refresh_token: SecretString::new("revoked-rt"),
+            scopes: vec![],
+            resource: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_plain, OAuthError::InvalidGrant(ref m) if m.contains("revoked via plain")),
+        "expected InvalidGrant fallback, got {err_plain:?}"
+    );
+
+    // 3. Other OAuth error -> OAuthError::TokenRefresh
     let err_client = client
         .refresh_token(&TokenRefreshRequest {
             token_endpoint: server.url("/token/invalid-client"),
@@ -1007,7 +1398,7 @@ async fn refresh_token_maps_invalid_grant_and_other_oauth_errors() {
         "expected TokenRefresh, got {err_client:?}"
     );
 
-    // 3. Parse failure on 200 OK never leaks access_token in error message
+    // 4. Parse failure on 200 OK never leaks access_token in error message
     let err_parse = client
         .refresh_token(&TokenRefreshRequest {
             token_endpoint: server.url("/token/malformed-with-secret"),
@@ -1028,4 +1419,51 @@ async fn refresh_token_maps_invalid_grant_and_other_oauth_errors() {
         !rendered.contains("ultra-secret-must-not-leak"),
         "error output leaked access_token: {rendered}"
     );
+
+    // 5. Non-200 error body containing token keywords is redacted
+    let err_500 = client
+        .refresh_token(&TokenRefreshRequest {
+            token_endpoint: server.url("/token/server-error-with-secret"),
+            client_id: "cid".to_owned(),
+            client_secret: None,
+            refresh_token: SecretString::new("rt"),
+            scopes: vec![],
+            resource: None,
+        })
+        .await
+        .unwrap_err();
+    let rendered_500 = format!("{err_500} / {err_500:?}");
+    assert!(
+        !rendered_500.contains("leaked-on-500"),
+        "500 error output leaked token: {rendered_500}"
+    );
+}
+
+#[test]
+fn request_dtos_redact_secrets_in_debug() {
+    let ex = TokenExchangeRequest {
+        token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
+        client_id: "cid".to_owned(),
+        client_secret: Some(SecretString::new("super-secret-client")),
+        code: SecretString::new("super-secret-code"),
+        redirect_uri: Url::parse("https://broker.example.ts.net/auth/callback").unwrap(),
+        pkce_verifier: Some(SecretString::new("super-secret-verifier")),
+        resource: None,
+    };
+    let ex_dbg = format!("{ex:?}");
+    assert!(!ex_dbg.contains("super-secret-client"));
+    assert!(!ex_dbg.contains("super-secret-code"));
+    assert!(!ex_dbg.contains("super-secret-verifier"));
+
+    let rf = TokenRefreshRequest {
+        token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
+        client_id: "cid".to_owned(),
+        client_secret: Some(SecretString::new("super-secret-client-2")),
+        refresh_token: SecretString::new("super-secret-refresh"),
+        scopes: vec![],
+        resource: None,
+    };
+    let rf_dbg = format!("{rf:?}");
+    assert!(!rf_dbg.contains("super-secret-client-2"));
+    assert!(!rf_dbg.contains("super-secret-refresh"));
 }

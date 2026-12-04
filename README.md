@@ -21,14 +21,18 @@ Neither the Rust crate nor the NixOS module contains protocol-specific code
 - **N:1 credential-to-route mapping**: a single credential (for example one
   Google OAuth grant with multiple scopes) can authenticate multiple distinct
   upstream routes without duplicating tokens or login flows.
-- **Strict listener separation**: the internal token endpoint (`/token/{cred}`)
-  and the operator authorization UI (`/`, `/auth/*`) bind to separate sockets.
-  `/token/*` is never mounted on the UI listener.
+- **Compile-time authority isolation**: the internal token listener
+  (`/token/{cred}`) and the operator authorization UI (`/`, `/auth/*`) bind to
+  separate sockets and are backed by mutually independent Rust modules
+  (`dispenser` vs `handshake`) so `/token/*` and raw bearer tokens are
+  unreachable from the UI by construction.
 - **Read-only configuration**: `config.toml` is never modified at runtime and
   contains no inline secrets (only `*_env` / `*_file` references), making it
   safe to generate into `/nix/store`.
 
 ## Architecture
+
+### Runtime Topology
 
 ```text
   API / Agent Clients                          Operator Browser (Tailnet / VPN)
@@ -46,23 +50,77 @@ Neither the Rust crate nor the NixOS module contains protocol-specific code
           |    <- Authorization |    - WWW-Authenticate       |
           v                     v                             v
   +-----------------------+  +-----------------+   +----------------------------+
-  | oauth-broker          |  | Upstream APIs   |   | oauth-broker               |
+  | boundary::token       |  | Upstream APIs   |   | boundary::auth             |
   | token_listen          |  | (Google, Slack, |   | ui_listen                  |
   | 127.0.0.1:8091        |  |  Notion, ...)   |   | 127.0.0.1:8092             |
   | - GET /token/{cred}   |  +-----------------+   | - GET  /                   |
   | - GET /_healthz       |                        | - POST /auth/start/{cred}  |
   +-----------+-----------+                        | - GET  /auth/callback      |
               |                                    | - POST /auth/paste/{cred}  |
-              +----------------+-------------------+ - POST /auth/revoke/{cred} |
-                               |                   | - GET  /_healthz           |
-                               v                   +----------------------------+
-                   +-----------------------+
-                   | TokenManager          |
-                   | - Singleflight Mutex  |
-                   | - PendingAuth (PKCE)  |
-                   | - CredentialStore     |
-                   |   (AEAD / file / mem) |
-                   +-----------------------+
+              v                                    | - POST /auth/revoke/{cred} |
+  +-----------------------+                        | - GET  /_healthz           |
+  | TokenDispenser        |                        +-------------+--------------+
+  | (dispense only)       |                                      |
+  +-----------+-----------+                                      v
+              |                                    +----------------------------+
+              |                                    | AuthController             |
+              |                                    | (handshake & status only)  |
+              |                                    +-------------+--------------+
+              |                                                  |
+              +------------------------+-------------------------+
+                                       v
+               +-----------------------------------------------+
+               | Shared kernel/vault/protocol primitives       |
+               | - CredentialStore (AEAD / file / memory)      |
+               | - OAuthClient (RFC 9728 / 8414 / 7591 / 2.1)  |
+               | - CredentialLocks & LastErrors (secret-free)  |
+               +-----------------------------------------------+
+```
+
+### Proof-Tree Module Architecture
+
+The crate is structured as a strict one-way dependency DAG whose modules,
+private constructors, and affine types encode the system proposition
+`P = (L1 ∧ L2 ∧ L3) ∧ (S1 ∧ S2 ∧ S3)` at compile time:
+
+```text
+                    kernel
+                 /    |     \
+              vault protocol  config
+                 \   / \   /
+            dispenser   handshake        <- mutually independent
+                |           |
+         boundary/token  boundary/auth   <- compile-time S2 isolation
+                 \         /
+                   main.rs               <- sole composition root
+```
+
+| Proposition | Guarantee | Compile-Time Witness / Enforcement |
+|---|---|---|
+| **L1** | Valid credential specs | `CredentialSpec`, `OAuthClientMode`, and `DiscoveryMode` (`Explicit` / `Issuer` / `Resource`) make missing or partial endpoint configs unrepresentable; `StaticSpec::new` pre-validates HTTP header bytes at startup. |
+| **L2** | OAuth 2.1 lifecycle & freshness | `TokenSet::evaluate` / `RefreshDecision` classifies `Fresh` / `NeedsRefresh` / `ExpiredUnrefreshable` and carries `&SecretString` evidence; `protocol` implements RFC 9728, RFC 8414, RFC 7591, PKCE S256, and RFC 8707. |
+| **L3** | Singleflight refresh | Private `RefreshPermit<'a>` inside `dispenser::singleflight::SingleflightRefresher` (backed by `CredentialLocks`) is the sole path to outbound `refresh_token` calls, with double-checked store reloads and RFC 6749 §6 empty-scope refresh. |
+| **S1** | Secret non-leakage | `SecretString` omits `Debug`, `Display`, and `Serialize`; `TokenSet`, `RegisteredClient`, and `StoredRecord` omit `Serialize`/`Deserialize` (serialized solely via private zeroizing DTOs in `vault/codec.rs`); `AuthorizedHeader` wraps a `sensitive` `HeaderValue` constructible only inside `kernel`; `CredentialStatusView` is structurally secret-free. |
+| **S2** | Authority separation & CSRF/state safety | `boundary::token` imports only `kernel` + `dispenser` (`TokenDispenser::dispense`), while `boundary::auth` imports only `kernel` + `handshake` (`AuthController`, which never returns `AuthorizedHeader` or `SecretString`). Every UI `POST` handler requires the private `SameOriginPost` extractor (`Sec-Fetch-Site`). `PendingAuth` and `VerifiedHandshake` are `!Clone`/`!Copy` affine types consumed by move on code exchange. |
+| **S3** | Staged config & authenticated persistence | Private-field pipeline `RawConfig -> SyntaxCheckedConfig -> ResolvedConfig` separates build-time `--syntax-only` checks from runtime secret resolution (`serve` consumes only resolved `kernel` specs). `vault/aead.rs` requires `&CredentialId` AAD binding on both `seal` and `unseal` over atomic `0600`/`0700` file writes. |
+
+### Directory Layout
+
+```text
+src/
+├── kernel/          # Pure domain types, SecretString/AuthorizedHeader, DiscoveryMode, errors, Clock
+├── config/          # 3-stage pipeline: raw.rs -> checked.rs -> resolved.rs (+ secret_ref.rs)
+├── vault/           # CredentialStore trait, private zeroizing codec.rs, memory.rs, file.rs, aead.rs
+├── protocol/        # OAuthClient trait/DTOs (mod.rs), client.rs, discovery.rs, dcr.rs, pkce.rs, auth_url.rs
+├── dispenser/       # TokenDispenser (dispense-only) + private RefreshPermit singleflight.rs
+├── handshake/       # AuthController (start/complete/paste/revoke/status), affine pending.rs, resolve.rs
+├── boundary/
+│   ├── mod.rs       # Dual-listener server with graceful SIGINT/SIGTERM shutdown
+│   ├── token.rs     # Internal /token/{cred} router (imports only kernel + dispenser)
+│   └── auth/        # Zero-JS HTML UI router (mod.rs), SameOriginPost (csrf.rs), maud views (views.rs)
+├── lib.rs
+└── main.rs          # CLI (serve / check / status) and sole composition root
+tests/               # Focused integration suites per layer: kernel, config, vault, protocol, dispenser, handshake, boundary
 ```
 
 ## Quick Start & CLI
@@ -237,33 +295,42 @@ Notion MCP endpoints behind Caddy), see
 
 ## Security Model
 
-- **Secret redaction & zeroization**: `SecretString` and `EncryptionKey` always
-  format as `[REDACTED]` in `Debug` and `Display` and zeroize memory on drop.
-  `SecretString` intentionally omits default `serde::Serialize`; persistence
-  uses private zeroizing DTOs inside `src/store.rs`, and `CredentialStatusView`
-  structurally contains no secrets.
-- **No secrets in config or Nix store**: `config.toml` has no inline token,
-  client secret, or encryption key fields; all secret references are resolved
-  from runtime environment variables or files.
-- **Authenticated encryption at rest**: `encrypted_file` uses ChaCha20-Poly1305
-  with a fresh CSPRNG 96-bit nonce per write and AAD bound to the credential ID,
-  so tampering, wrong keys, or renaming one credential file to another all fail
-  decryption cleanly.
-- **Atomic `0600` persistence**: files are written to a random sibling temp file
-  created with `O_EXCL` (`create_new`) and mode `0600`, `fsync`ed, and renamed
-  atomically into a `0700` directory.
-- **Singleflight refresh**: per-credential async mutex with double-checked store
-  re-reads ensures concurrent `/token/{cred}` requests trigger at most one
-  upstream refresh and avoid rotating-refresh-token races.
-- **OAuth flow hardening**: PKCE S256 enabled by default, CSPRNG one-time CSRF
-  `state` with strict TTL expiry, zero-JS HTML UI (auto-escaped at compile time
-  via `maud`), and `Cache-Control: no-store` on token responses.
-- **Proxy isolation**: `/token/*` is never served on `ui_listen` and is
-  explicitly blocked (`404`) on Caddy virtual hosts. Upstream `WWW-Authenticate`
-  headers are stripped (`header_down -WWW-Authenticate`) so expired upstream
-  tokens do not induce downstream clients to start competing OAuth flows.
-  Inbound Bearer checks in Caddy evaluate `{env.<VAR>}` at request time and fail
-  closed (`401`) if the environment variable is unset or empty.
+- **Secret non-leakage & zeroization (S1)**: `SecretString` omits `Debug`,
+  `Display`, and `serde::Serialize` and zeroizes memory on drop;
+  `EncryptionKey` and `AuthorizedHeader` redact `Debug`, omit `Display` /
+  `Serialize`, and mark HTTP header values `sensitive`. `TokenSet`,
+  `RegisteredClient`, and `StoredRecord` omit `Serialize` entirely — persistence
+  goes exclusively through private zeroizing DTOs in `src/vault/codec.rs`, and
+  `CredentialStatusView` structurally contains no secret types.
+- **No secrets in config or Nix store (S3)**: `config.toml` has no inline token,
+  client secret, or encryption key fields; `RawConfig -> SyntaxCheckedConfig ->
+  ResolvedConfig` enforces that build-time checks never touch runtime secrets
+  and `serve` only accepts fully resolved specifications.
+- **Authenticated encryption at rest (S3)**: `encrypted_file` (`src/vault/aead.rs`)
+  uses ChaCha20-Poly1305 with a fresh CSPRNG 96-bit nonce per write and mandatory
+  AAD bound to `CredentialId`, so tampering, wrong keys, or renaming one
+  credential file to another all fail decryption cleanly.
+- **Atomic `0600` persistence**: `src/vault/file.rs` writes to a random sibling
+  temp file created with `O_EXCL` (`create_new`) and mode `0600`, `fsync`s, and
+  renames atomically into a `0700` directory.
+- **Singleflight refresh (L3)**: `RefreshPermit<'a>` over shared per-credential
+  `CredentialLocks` with double-checked store reloads ensures concurrent
+  `/token/{cred}` requests trigger at most one upstream refresh and serialize
+  cleanly against re-authorization and revocation.
+- **OAuth flow & UI hardening (S2)**: PKCE S256 enabled by default, one-time
+  CSPRNG CSRF `state` backed by `!Clone`/`!Copy` `PendingAuth` /
+  `VerifiedHandshake` with strict TTL expiry, mandatory `SameOriginPost`
+  (`Sec-Fetch-Site`) CSRF extractor on every state-changing UI `POST` route,
+  zero-JS `maud` HTML UI with hardened CSP (`default-src 'none'; style-src
+  'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'`), and
+  `Cache-Control: no-store` on token responses.
+- **Proxy isolation (S2)**: `boundary::auth` cannot import `dispenser`, so
+  `/token/*` is structurally absent from `ui_listen`, and Caddy virtual hosts
+  also explicitly block `/token/*` (`404`). Upstream `WWW-Authenticate` headers
+  are stripped (`header_down -WWW-Authenticate`) and `boundary::token` never
+  emits `WWW-Authenticate` on `401`/`503`. Inbound Bearer checks in Caddy
+  evaluate `{env.<VAR>}` at request time and fail closed (`401`) if unset or
+  empty.
 
 ## License
 

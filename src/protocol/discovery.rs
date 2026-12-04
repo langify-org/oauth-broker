@@ -3,40 +3,31 @@ use reqwest::StatusCode;
 use tracing::debug;
 use url::Url;
 
-use crate::error::OAuthError;
-use crate::types::{AuthServerMetadata, ProtectedResourceMetadata};
+use crate::kernel::{AuthServerMetadata, OAuthError, ProtectedResourceMetadata};
 
-const MAX_ERROR_BODY_LEN: usize = 512;
+pub(crate) const MAX_ERROR_BODY_LEN: usize = 512;
 
-/// Validates that `url` uses `http` or `https` and includes a host.
-pub(crate) fn validate_config_http_url(field: &str, url: &Url) -> Result<(), OAuthError> {
+fn check_http_url(url: &Url) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(OAuthError::Configuration(format!(
-            "{field} must use http or https scheme, got '{}'",
+        return Err(format!(
+            "must use http or https scheme, got '{}'",
             url.scheme()
-        )));
+        ));
     }
     if url.host_str().is_none() {
-        return Err(OAuthError::Configuration(format!(
-            "{field} must include a host"
-        )));
+        return Err("must include a host".to_owned());
     }
     Ok(())
 }
 
+/// Validates that a caller-supplied URL uses `http` or `https` and includes a host.
+pub(crate) fn validate_config_http_url(field: &str, url: &Url) -> Result<(), OAuthError> {
+    check_http_url(url).map_err(|reason| OAuthError::Configuration(format!("{field} {reason}")))
+}
+
 fn validate_response_http_url(field: &str, url: &Url) -> Result<(), OAuthError> {
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(OAuthError::InvalidResponse(format!(
-            "metadata field '{field}' must use http or https scheme, got '{}'",
-            url.scheme()
-        )));
-    }
-    if url.host_str().is_none() {
-        return Err(OAuthError::InvalidResponse(format!(
-            "metadata field '{field}' must include a host"
-        )));
-    }
-    Ok(())
+    check_http_url(url)
+        .map_err(|reason| OAuthError::InvalidResponse(format!("metadata field '{field}' {reason}")))
 }
 
 /// Builds the ordered RFC 9728 §3.1 Protected Resource Metadata candidate URLs.
@@ -44,9 +35,7 @@ fn validate_response_http_url(field: &str, url: &Url) -> Result<(), OAuthError> 
 /// If `resource_url` contains a non-empty path (or query), the path-scoped
 /// `/.well-known/oauth-protected-resource<path>` URL is tried first, followed
 /// by the root `/.well-known/oauth-protected-resource` fallback.
-pub(crate) fn protected_resource_discovery_urls(
-    resource_url: &Url,
-) -> Result<Vec<Url>, OAuthError> {
+pub fn protected_resource_discovery_urls(resource_url: &Url) -> Result<Vec<Url>, OAuthError> {
     validate_config_http_url("resource_url", resource_url)?;
 
     let trimmed_path = resource_url.path().trim_end_matches('/');
@@ -82,7 +71,7 @@ pub(crate) fn protected_resource_discovery_urls(
 /// 2. `<origin>/.well-known/openid-configuration<path>` (OIDC path-inserted)
 /// 3. `<origin><path>/.well-known/openid-configuration` (OIDC Discovery 1.0 §4)
 /// 4. `<origin><path>/.well-known/oauth-authorization-server` (fallback)
-pub(crate) fn auth_server_discovery_urls(issuer: &Url) -> Result<Vec<Url>, OAuthError> {
+pub fn auth_server_discovery_urls(issuer: &Url) -> Result<Vec<Url>, OAuthError> {
     validate_config_http_url("auth_server", issuer)?;
 
     let trimmed_path = issuer.path().trim_end_matches('/');
@@ -193,13 +182,13 @@ async fn fetch_first_available_json(
             .header(ACCEPT, "application/json")
             .send()
             .await
-            .map_err(|err| OAuthError::from_reqwest(format!("{context} ({url})"), err))?;
+            .map_err(|err| OAuthError::transport(format!("{context} ({url})"), err.to_string()))?;
 
         let status = resp.status();
         let bytes = resp
             .bytes()
             .await
-            .map_err(|err| OAuthError::from_reqwest(format!("{context} ({url})"), err))?;
+            .map_err(|err| OAuthError::transport(format!("{context} ({url})"), err.to_string()))?;
 
         if status == StatusCode::OK {
             return Ok((url.clone(), bytes.to_vec()));
@@ -222,13 +211,26 @@ async fn fetch_first_available_json(
         return Err(OAuthError::HttpStatus {
             context: format!("{context} ({url})"),
             status: status.as_u16(),
-            body: truncate_utf8(&bytes, MAX_ERROR_BODY_LEN),
+            body: sanitize_error_body(&bytes),
         });
     }
 
     Err(OAuthError::Discovery(format!(
         "{context} failed: no discovery candidate URLs"
     )))
+}
+
+pub(crate) fn sanitize_error_body(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("access_token")
+        || lower.contains("refresh_token")
+        || lower.contains("client_secret")
+        || lower.contains("id_token")
+    {
+        return "[redacted response body]".to_owned();
+    }
+    truncate_utf8(body, MAX_ERROR_BODY_LEN)
 }
 
 pub(crate) fn truncate_utf8(bytes: &[u8], max_chars: usize) -> String {
@@ -240,87 +242,5 @@ pub(crate) fn truncate_utf8(bytes: &[u8], max_chars: usize) -> String {
         let mut out: String = trimmed.chars().take(max_chars).collect();
         out.push_str("...");
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn protected_resource_urls_path_scoped_and_root_fallback() {
-        let resource = Url::parse("https://drive.googleapis.com/api/v1self").unwrap();
-        let urls = protected_resource_discovery_urls(&resource).unwrap();
-        assert_eq!(
-            urls,
-            vec![
-                Url::parse(
-                    "https://drive.googleapis.com/.well-known/oauth-protected-resource/api/v1self"
-                )
-                .unwrap(),
-                Url::parse("https://drive.googleapis.com/.well-known/oauth-protected-resource")
-                    .unwrap(),
-            ]
-        );
-    }
-
-    #[test]
-    fn protected_resource_urls_root_only_when_no_path() {
-        for raw in ["https://api.slack.com", "https://api.slack.com/"] {
-            let resource = Url::parse(raw).unwrap();
-            let urls = protected_resource_discovery_urls(&resource).unwrap();
-            assert_eq!(
-                urls,
-                vec![
-                    Url::parse("https://api.slack.com/.well-known/oauth-protected-resource")
-                        .unwrap()
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn auth_server_urls_normalize_trailing_slash_on_root_issuer() {
-        for raw in [
-            "https://accounts.google.com",
-            "https://accounts.google.com/",
-        ] {
-            let issuer = Url::parse(raw).unwrap();
-            let urls = auth_server_discovery_urls(&issuer).unwrap();
-            assert_eq!(
-                urls,
-                vec![
-                    Url::parse(
-                        "https://accounts.google.com/.well-known/oauth-authorization-server"
-                    )
-                    .unwrap(),
-                    Url::parse("https://accounts.google.com/.well-known/openid-configuration")
-                        .unwrap(),
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn auth_server_urls_include_rfc8414_and_oidc_fallbacks_for_path_issuer() {
-        let issuer = Url::parse("https://auth.example.com/realms/main/").unwrap();
-        let urls = auth_server_discovery_urls(&issuer).unwrap();
-        assert_eq!(
-            urls,
-            vec![
-                Url::parse(
-                    "https://auth.example.com/.well-known/oauth-authorization-server/realms/main"
-                )
-                .unwrap(),
-                Url::parse("https://auth.example.com/.well-known/openid-configuration/realms/main")
-                    .unwrap(),
-                Url::parse("https://auth.example.com/realms/main/.well-known/openid-configuration")
-                    .unwrap(),
-                Url::parse(
-                    "https://auth.example.com/realms/main/.well-known/oauth-authorization-server"
-                )
-                .unwrap(),
-            ]
-        );
     }
 }

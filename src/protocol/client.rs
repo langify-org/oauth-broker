@@ -1,12 +1,4 @@
-pub mod dcr;
-pub mod discovery;
-pub mod pkce;
-
-#[cfg(test)]
-mod tests;
-
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -18,136 +10,26 @@ use oauth2::basic::{
     BasicClient, BasicErrorResponseType, BasicRequestTokenError, BasicTokenResponse, BasicTokenType,
 };
 use oauth2::{
-    AsyncHttpClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
-    HttpClientError, HttpRequest, HttpResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
-    RefreshToken, RequestTokenError, Scope, TokenResponse as _, TokenUrl,
+    AsyncHttpClient, AuthorizationCode, ClientId, ClientSecret, EndpointNotSet, EndpointSet,
+    HttpClientError, HttpRequest, HttpResponse, PkceCodeVerifier, RedirectUrl, RefreshToken,
+    RequestTokenError, Scope, TokenResponse as _, TokenUrl,
 };
 use tracing::debug;
 use url::Url;
 
-use crate::error::OAuthError;
-use crate::traits::{
-    ClientRegistrationRequest, OAuthProviderClient, TokenExchangeRequest, TokenRefreshRequest,
-};
-use crate::types::{
-    AuthServerMetadata, ProtectedResourceMetadata, RegisteredClient, SecretString, TokenSet,
+use crate::kernel::{
+    validate_auth_scheme, AuthServerMetadata, OAuthError, ProtectedResourceMetadata,
+    RegisteredClient, SecretString, TokenSet,
 };
 
-pub use pkce::{generate_pkce_verifier, generate_state, pkce_s256_challenge};
-
-use discovery::{truncate_utf8, validate_config_http_url};
+use super::dcr;
+use super::discovery::{self, sanitize_error_body, validate_config_http_url};
+use super::{ClientRegistrationRequest, OAuthClient, TokenExchangeRequest, TokenRefreshRequest};
 
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_ERROR_BODY_LEN: usize = 512;
 
-const RESERVED_AUTH_PARAMS: &[&str] = &[
-    "response_type",
-    "client_id",
-    "redirect_uri",
-    "state",
-    "code_challenge",
-    "code_challenge_method",
-];
-
-/// Parameters for building an OAuth 2.1 authorization redirect URL (with optional PKCE S256).
-#[derive(Clone, Debug)]
-pub struct AuthorizationUrlParams<'a> {
-    pub authorization_endpoint: &'a Url,
-    pub client_id: &'a str,
-    pub redirect_uri: &'a Url,
-    pub scopes: &'a [String],
-    pub state: &'a str,
-    pub pkce: bool,
-    pub resource: Option<&'a Url>,
-    pub extra_auth_params: &'a BTreeMap<String, String>,
-}
-
-/// Output of building an authorization request.
-#[derive(Clone, Debug)]
-pub struct BuiltAuthorizationUrl {
-    pub url: Url,
-    pub pkce_verifier: Option<SecretString>,
-}
-
-/// Builds an OAuth 2.1 authorization URL and generates a PKCE S256 verifier when enabled.
-pub fn build_authorization_url(
-    params: &AuthorizationUrlParams<'_>,
-) -> Result<BuiltAuthorizationUrl, OAuthError> {
-    validate_config_http_url("authorization_endpoint", params.authorization_endpoint)?;
-    validate_config_http_url("redirect_uri", params.redirect_uri)?;
-    if let Some(resource) = params.resource {
-        validate_config_http_url("resource", resource)?;
-    }
-
-    let client_id = params.client_id.trim();
-    if client_id.is_empty() {
-        return Err(OAuthError::Configuration(
-            "client_id must not be empty".to_owned(),
-        ));
-    }
-    if params.state.trim().is_empty() {
-        return Err(OAuthError::Configuration(
-            "state must not be empty".to_owned(),
-        ));
-    }
-
-    for key in params.extra_auth_params.keys() {
-        if key.trim().is_empty() {
-            return Err(OAuthError::Configuration(
-                "extra_auth_params must not contain an empty parameter name".to_owned(),
-            ));
-        }
-        if RESERVED_AUTH_PARAMS.contains(&key.as_str()) {
-            return Err(OAuthError::Configuration(format!(
-                "extra_auth_params must not override reserved OAuth parameter '{key}'"
-            )));
-        }
-    }
-
-    let client = BasicClient::new(ClientId::new(client_id.to_owned()))
-        .set_auth_uri(AuthUrl::from_url(params.authorization_endpoint.clone()))
-        .set_redirect_uri(RedirectUrl::from_url(params.redirect_uri.clone()));
-
-    let mut request = client.authorize_url(|| CsrfToken::new(params.state.to_owned()));
-
-    let pkce_verifier = if params.pkce {
-        let verifier = generate_pkce_verifier();
-        let challenge = PkceCodeChallenge::from_code_verifier_sha256(&PkceCodeVerifier::new(
-            verifier.expose_secret().to_owned(),
-        ));
-        request = request.set_pkce_challenge(challenge);
-        Some(verifier)
-    } else {
-        None
-    };
-
-    for scope in params
-        .scopes
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        request = request.add_scope(Scope::new(scope.to_owned()));
-    }
-
-    if let Some(resource) = params.resource {
-        request = request.add_extra_param("resource", resource.as_str());
-    }
-
-    for (key, value) in params.extra_auth_params {
-        if key == "resource" && params.resource.is_some() {
-            continue;
-        }
-        request = request.add_extra_param(key.as_str(), value.as_str());
-    }
-
-    let (url, _csrf) = request.url();
-    Ok(BuiltAuthorizationUrl { url, pkce_verifier })
-}
-
-/// Production HTTP implementation of `OAuthProviderClient` backed by `reqwest` (rustls)
-/// and `oauth2`.
+/// Production HTTP implementation of `OAuthClient` backed by `reqwest` (rustls) and `oauth2`.
 #[derive(Clone, Debug)]
 pub struct ReqwestOAuthClient {
     http: reqwest::Client,
@@ -158,12 +40,15 @@ impl ReqwestOAuthClient {
     /// redirects disabled to prevent credential leaks across redirect targets.
     pub fn new() -> Result<Self, OAuthError> {
         let http = reqwest::Client::builder()
+            .use_rustls_tls()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(HTTP_REQUEST_TIMEOUT)
             .user_agent(concat!("oauth-broker/", env!("CARGO_PKG_VERSION")))
             .build()
-            .map_err(|err| OAuthError::from_reqwest("initializing OAuth HTTP client", err))?;
+            .map_err(|err| {
+                OAuthError::transport("initializing OAuth HTTP client", err.to_string())
+            })?;
 
         Ok(Self { http })
     }
@@ -172,6 +57,37 @@ impl ReqwestOAuthClient {
     pub fn with_http_client(http: reqwest::Client) -> Self {
         Self { http }
     }
+}
+
+type TokenClient =
+    BasicClient<EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
+
+fn build_token_client<'a>(
+    token_endpoint: &Url,
+    resource: Option<&Url>,
+    raw_client_id: &'a str,
+    client_secret: Option<&SecretString>,
+) -> Result<(TokenClient, &'a str, bool), OAuthError> {
+    validate_config_http_url("token_endpoint", token_endpoint)?;
+    if let Some(resource) = resource {
+        validate_config_http_url("resource", resource)?;
+    }
+
+    let client_id = raw_client_id.trim();
+    if client_id.is_empty() {
+        return Err(OAuthError::Configuration(
+            "client_id must not be empty".to_owned(),
+        ));
+    }
+
+    let active_secret = client_secret.filter(|s| !s.is_empty());
+    let mut client = BasicClient::new(ClientId::new(client_id.to_owned()))
+        .set_token_uri(TokenUrl::from_url(token_endpoint.clone()));
+    if let Some(secret) = active_secret {
+        client = client.set_client_secret(ClientSecret::new(secret.expose_secret().to_owned()));
+    }
+
+    Ok((client, client_id, active_secret.is_some()))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -223,7 +139,7 @@ impl<'c> AsyncHttpClient<'c> for StatusTrackingClient {
 }
 
 #[async_trait]
-impl OAuthProviderClient for ReqwestOAuthClient {
+impl OAuthClient for ReqwestOAuthClient {
     async fn discover_protected_resource(
         &self,
         resource_url: &Url,
@@ -246,30 +162,18 @@ impl OAuthProviderClient for ReqwestOAuthClient {
     }
 
     async fn exchange_code(&self, req: &TokenExchangeRequest) -> Result<TokenSet, OAuthError> {
-        validate_config_http_url("token_endpoint", &req.token_endpoint)?;
         validate_config_http_url("redirect_uri", &req.redirect_uri)?;
-        if let Some(ref resource) = req.resource {
-            validate_config_http_url("resource", resource)?;
-        }
-
-        let client_id = req.client_id.trim();
-        if client_id.is_empty() {
-            return Err(OAuthError::Configuration(
-                "client_id must not be empty".to_owned(),
-            ));
-        }
         if req.code.is_empty() {
             return Err(OAuthError::Configuration(
                 "authorization code must not be empty".to_owned(),
             ));
         }
-
-        let client_secret = req.client_secret.as_ref().filter(|s| !s.is_empty());
-        let mut client = BasicClient::new(ClientId::new(client_id.to_owned()))
-            .set_token_uri(TokenUrl::from_url(req.token_endpoint.clone()));
-        if let Some(secret) = client_secret {
-            client = client.set_client_secret(ClientSecret::new(secret.expose_secret().to_owned()));
-        }
+        let (client, client_id, confidential) = build_token_client(
+            &req.token_endpoint,
+            req.resource.as_ref(),
+            &req.client_id,
+            req.client_secret.as_ref(),
+        )?;
 
         let redirect_uri = RedirectUrl::from_url(req.redirect_uri.clone());
         let mut request = client
@@ -280,7 +184,6 @@ impl OAuthProviderClient for ReqwestOAuthClient {
             request = request
                 .set_pkce_verifier(PkceCodeVerifier::new(verifier.expose_secret().to_owned()));
         }
-
         if let Some(ref resource) = req.resource {
             request = request.add_extra_param("resource", resource.as_str());
         }
@@ -288,7 +191,7 @@ impl OAuthProviderClient for ReqwestOAuthClient {
         debug!(
             token_endpoint = %req.token_endpoint,
             client_id,
-            confidential = client_secret.is_some(),
+            confidential,
             has_pkce_verifier = req.pkce_verifier.as_ref().is_some_and(|v| !v.is_empty()),
             has_resource = req.resource.is_some(),
             "exchanging authorization code for tokens"
@@ -309,38 +212,26 @@ impl OAuthProviderClient for ReqwestOAuthClient {
             expires_at = ?token_set.expires_at,
             "authorization code exchange succeeded"
         );
-
         Ok(token_set)
     }
 
     async fn refresh_token(&self, req: &TokenRefreshRequest) -> Result<TokenSet, OAuthError> {
-        validate_config_http_url("token_endpoint", &req.token_endpoint)?;
-        if let Some(ref resource) = req.resource {
-            validate_config_http_url("resource", resource)?;
-        }
-
-        let client_id = req.client_id.trim();
-        if client_id.is_empty() {
-            return Err(OAuthError::Configuration(
-                "client_id must not be empty".to_owned(),
-            ));
-        }
         if req.refresh_token.is_empty() {
             return Err(OAuthError::Configuration(
                 "refresh_token must not be empty".to_owned(),
             ));
         }
-
-        let client_secret = req.client_secret.as_ref().filter(|s| !s.is_empty());
-        let mut client = BasicClient::new(ClientId::new(client_id.to_owned()))
-            .set_token_uri(TokenUrl::from_url(req.token_endpoint.clone()));
-        if let Some(secret) = client_secret {
-            client = client.set_client_secret(ClientSecret::new(secret.expose_secret().to_owned()));
-        }
+        let (client, client_id, confidential) = build_token_client(
+            &req.token_endpoint,
+            req.resource.as_ref(),
+            &req.client_id,
+            req.client_secret.as_ref(),
+        )?;
 
         let refresh_token = RefreshToken::new(req.refresh_token.expose_secret().to_owned());
         let mut request = client.exchange_refresh_token(&refresh_token);
 
+        // RFC 6749 §6: omit `scope` completely when `req.scopes` is empty.
         for scope in req
             .scopes
             .iter()
@@ -349,7 +240,6 @@ impl OAuthProviderClient for ReqwestOAuthClient {
         {
             request = request.add_scope(Scope::new(scope.to_owned()));
         }
-
         if let Some(ref resource) = req.resource {
             request = request.add_extra_param("resource", resource.as_str());
         }
@@ -357,7 +247,7 @@ impl OAuthProviderClient for ReqwestOAuthClient {
         debug!(
             token_endpoint = %req.token_endpoint,
             client_id,
-            confidential = client_secret.is_some(),
+            confidential,
             scope_count = req.scopes.len(),
             has_resource = req.resource.is_some(),
             "refreshing OAuth access token"
@@ -378,7 +268,6 @@ impl OAuthProviderClient for ReqwestOAuthClient {
             expires_at = ?token_set.expires_at,
             "token refresh succeeded"
         );
-
         Ok(token_set)
     }
 }
@@ -398,11 +287,15 @@ fn token_response_to_token_set(
         BasicTokenType::Bearer => "Bearer".to_owned(),
         BasicTokenType::Mac => "MAC".to_owned(),
         BasicTokenType::Extension(ext) => {
-            let trimmed = ext.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("bearer") {
+            if ext.trim().is_empty() {
                 "Bearer".to_owned()
             } else {
-                trimmed.to_owned()
+                validate_auth_scheme(ext).map_err(|err| {
+                    OAuthError::InvalidResponse(format!(
+                        "token endpoint returned invalid token_type: {}",
+                        err.reason
+                    ))
+                })?
             }
         }
     };
@@ -410,7 +303,7 @@ fn token_response_to_token_set(
     let expires_at = resp
         .expires_in()
         .and_then(|dur| chrono::Duration::from_std(dur).ok())
-        .map(|dur| now + dur);
+        .and_then(|dur| now.checked_add_signed(dur));
 
     let refresh_token = resp
         .refresh_token()
@@ -434,7 +327,8 @@ fn token_response_to_token_set(
         token_type,
         expires_at,
         scopes,
-    })
+    }
+    .with_normalized_token_type())
 }
 
 fn map_token_error(
@@ -458,13 +352,13 @@ fn map_token_error(
                 }
             }
         }
-        RequestTokenError::Request(http_err) => match http_err {
-            HttpClientError::Reqwest(req_err) => OAuthError::from_reqwest(op.context(), *req_err),
-            other => OAuthError::Transport {
-                context: op.context().to_owned(),
-                message: other.to_string(),
+        RequestTokenError::Request(http_err) => OAuthError::transport(
+            op.context(),
+            match http_err {
+                HttpClientError::Reqwest(req_err) => req_err.to_string(),
+                other => other.to_string(),
             },
-        },
+        ),
         RequestTokenError::Parse(parse_err, raw_body) => {
             if status != 0 && status != 200 {
                 if let Some(detail) = extract_invalid_grant_fallback(&raw_body) {
@@ -487,7 +381,7 @@ fn map_token_error(
                 OAuthError::HttpStatus {
                     context: op.context().to_owned(),
                     status,
-                    body: msg,
+                    body: sanitize_error_body(msg.as_bytes()),
                 }
             } else {
                 match op {
@@ -514,16 +408,4 @@ fn extract_invalid_grant_fallback(body: &[u8]) -> Option<String> {
         Some(desc) => format!("invalid_grant: {desc}"),
         None => "invalid_grant".to_owned(),
     })
-}
-
-fn sanitize_error_body(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body);
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("access_token")
-        || lower.contains("refresh_token")
-        || lower.contains("client_secret")
-    {
-        return "[redacted response body]".to_owned();
-    }
-    truncate_utf8(body, MAX_ERROR_BODY_LEN)
 }
