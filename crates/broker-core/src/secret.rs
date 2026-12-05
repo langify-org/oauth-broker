@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Stage 1 foundation consumed by Stage 2 runtime/oauth/outbound modules.
-
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
@@ -82,6 +80,7 @@ impl<K: SecretKind> Secret<K> {
     pub(crate) fn expose(&self, _: ExposeWitness) -> &str {
         self.0.as_str()
     }
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
@@ -350,9 +349,6 @@ impl AuthGate {
     }
     pub(crate) fn bump_session_epoch(&self) -> u64 {
         self.session_epoch.fetch_add(1, Ordering::AcqRel) + 1
-    }
-    pub(crate) fn session_epoch(&self) -> u64 {
-        self.session_epoch.load(Ordering::Acquire)
     }
 }
 

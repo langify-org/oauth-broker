@@ -23,7 +23,6 @@ pub fn format_unix_rfc3339(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-#[allow(dead_code)] // Consumed by Stage 2 runtime/operator modules.
 pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

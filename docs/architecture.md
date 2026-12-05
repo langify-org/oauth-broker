@@ -21,7 +21,7 @@ The design has zero protocol-specific coupling beyond HTTP and OAuth 2.1.
                   v              v
      proxy_listen (:8090)   ui_listen (:8092)
      - Req<Raw->Armed>      - Host + Origin/Sec-Fetch-Site CSRF
-     - CleanPath & ACL      - &SessionProof + non-DoS AuthGate
+     - CleanPath & ACL      - &SessionProof + verify-first AuthGate
      - 1x 401 replay        - revocable epoch sessions & flow cookie
      - rustls + PermitBody  - zero-JS Maud HTML + /api/status
 ```
@@ -31,7 +31,7 @@ crates/
 ├── broker-core/            # Trusted Computing Base (lib, #![forbid(unsafe_code)])
 │   ├── src/
 │   │   ├── lib.rs          # Public surface + 4 compile_fail doctests
-│   │   ├── refined.rs      # Refined<T, P>, URL types, CleanPath, BoundedExpiry, canonical_sha256
+│   │   ├── refined.rs      # Refined<T, P>, URL types, CleanPath, clamp_expiry_secs/safe_mono_add, canonical_sha256
 │   │   ├── spec.rs         # Phase-indexed Spec<Parsed> -> Spec<Loaded>, DenyUnknown, binding_hash
 │   │   ├── time.rs         # Std-only UTC RFC 3339 formatter (zero chrono)
 │   │   ├── secret.rs       # [pub(crate)] Secret<K> (!Clone), VaultKey, ExposeWitness, KeyedVerifier, AuthGate
@@ -58,15 +58,15 @@ Across workspace `Cargo.toml` files, `oauth2`, `chrono`, `rand`, `async-trait`, 
    A compile-time `const _: ()` block exhaustively verifies every cell: `Missing`/`Expired` never serve, `Join`/`Cooling`/`Impossible` never spawn, `on_401` retries stale generations immediately (`RetryNow`) and maps current-generation `401`s via `observe_401`, and `view_state` stays coherent with `lease` (`NeedsLogin` ↔ `NeedsLogin`, `Backoff` ↔ `Backoff`).
 2. **Dependent `Chain` telescope + `#[must_use] Displaced`** (`chain.rs`):
    `Chain` is `Unpinned | Pinned(Box<PinnedEndpoints>) | Registered(Arc<Issuer>) | Granted(Arc<Issuer>, Grant)`.
-   A `Grant` cannot exist outside the `Issuer` that minted it: `install_initial_stage12()` refuses `Granted`, so an abandoned discovery/login in `begin()` never mutates a live grant's issuer or token endpoint.
-   Every transition that clears, replaces, or orphans tokens returns `#[must_use] Displaced` (`Vec<RevokeItem>` holding typed `RevokeSecret::{Access, Refresh}` + `Arc<Issuer>`) so displaced tokens are handed to RFC 7009 revocation.
+   A `Grant` cannot exist outside the `Issuer` that minted it: `install_initial_stage12()` only installs Stage 1/2 on `Unpinned | Pinned(_)`, so when a `Registered` or `Granted` chain already exists, Stage 1/2 replacement happens atomically on handshake commit (an abandoned re-login in `begin()` never mutates a live grant's issuer or token endpoint).
+   Same-issuer re-login drops superseded tokens without RFC 7009 revocation (avoiding RFC 7009 §2.1 grant-wide self-revocation on providers like Google, and likewise on same-issuer handshake persist failure while a live same-issuer grant exists); explicit `Revoke`, `InvalidGrant`, cross-issuer switch, and stale-epoch orphans return `#[must_use] Displaced` (`Vec<RevokeItem>` holding typed `RevokeSecret::{Access, Refresh}` + `Arc<Issuer>`) for best-effort RFC 7009 revocation.
 3. **Pure Mealy `Slot::step(now_mono, now_unix, Event) -> Vec<Effect>`** (`lifecycle.rs`, `runtime.rs`):
-   Production (`interpret_effects`) and the exhaustive BFS model checker execute the **exact same `Slot::step`** against a ghost disk and token conservation ledger.
-4. **Typestate `Req<Raw, B> -> Req<Authed, B> -> Req<Routed<'r>, B> -> Armed<'r, B>` + Free-Monoid `CleanPath` + 401-free `Post`** (`pipeline.rs`, `refined.rs`):
+   Production (`interpret_effects`) and the bounded exhaustive BFS state-space exploration execute the **exact same `Slot::step`** against a ghost disk and token conservation ledger.
+4. **Typestate `Req<Raw, B> -> Req<Authed, B> -> Req<Routed<'r>, B> -> Armed<'r, B>` + `CleanPath` + 401-free `Post`** (`pipeline.rs`, `refined.rs`):
    `Raw::authenticate` validates Bearer auth before routing (preventing unauthenticated route enumeration).
-   `CleanPath` parses path segments and rejects `.`, `..`, `%2e%2e`, `/.%2E`, `/%2f`, `/%5c`, `\`, NUL, and invalid UTF-8; left-division (`strip_prefix`) and prefix-preserving `join` prevent upstream base-path escapes.
+   `CleanPath` preserves trailing slashes while rejecting `//`, `.`, `..`, `%2e%2e`, `/.%2E`, `..;`, `.;`, `/%2f`, `/%5c`, `\`, `%00`, NUL, and invalid UTF-8; left-division (`strip_prefix`) and prefix-preserving `join` prevent upstream base-path escapes.
    Unified `strip_headers` removes RFC 9110 hop-by-hop + `Connection`-nominated headers plus `Authorization`, `Host`, `Forwarded`, and `X-Forwarded-*` on inbound requests (and `WWW-Authenticate`, `Set-Cookie`, and hop-by-hop headers on responses).
-   Post-auth errors return `Post`, which has no `401` variant (`const _: ()` checked across all 7 variants), lifting "Dataplane never emits `401` after auth" into Tier 1.
+   Post-auth errors return `Post`, whose error enum has no `401` variant at compile time (`const _: ()` checked across all 7 variants); on the upstream success path, `check_upstream_status` additionally maps upstream `401` responses to `502` at runtime.
 
 ## 3. Tier 1 — Compile-Time Guarantees (`rustc`)
 
@@ -78,7 +78,7 @@ Both crates enforce `#![forbid(unsafe_code)]` with zero `pub(in crate::...)` vis
 | Phase-indexed `Spec` & secret opacity | `spec.rs`, `secret.rs`, `sealed.rs`, `lib.rs` | `secret`, `sealed`, `chain`, `lifecycle`, `pipeline`, `oauth`, `outbound`, `runtime`, and `Loaded` are crate-private; `open()` reads secrets strictly inside `broker-core`. |
 | Disjoint handles & `&SessionProof` | `runtime.rs` | `open()` returns `(Dataplane, Operator, ShutdownHandle)`; `Operator` returns zero tokens/headers, and `status`, `begin`, `complete`, `complete_from_url`, `revoke`, and `logout` all require an unforgeable `&SessionProof` (`!Clone`, private constructor). |
 | Linear secrets & `Chain` / `Displaced` | `secret.rs`, `chain.rs` | `Secret<K>` and `VaultKey` are `!Clone` zeroize-on-drop; moving `Secret<Refresh>` into an active refresh makes duplicate concurrent refreshes on the same token unrepresentable; `Displaced` is `#[must_use]`. |
-| Typestate pipeline & 401-free `Post` | `pipeline.rs` | `Armed` can only be constructed after `authenticate` → `route` → `arm`; `Post` cannot encode HTTP `401` (`const _: ()` verified). |
+| Typestate pipeline & 401-free `Post` | `pipeline.rs` | `Armed` can only be constructed after `authenticate` → `route` → `arm`; `Post` error enum has no HTTP `401` variant (`const _: ()` verified; upstream `401` responses are additionally mapped to `502` at runtime). |
 | Exhaustive 16-cell `lease` / `view_state` proof | `lifecycle.rs` | `const _: ()` verifies every `lease` (16), `on_401` (32), and `view_state` (16) cell at compile time. |
 
 Four `compile_fail` doctests in `crates/broker-core/src/lib.rs` run under `cargo test`:
@@ -89,23 +89,23 @@ Four `compile_fail` doctests in `crates/broker-core/src/lib.rs` run under `cargo
 
 ## 4. Tier 2 — Mechanically Checked & Tested Runtime Invariants
 
-### Bisimilar BFS Model Check & Schedule Fuzzer (`lifecycle.rs`)
+### Bounded Exhaustive BFS State-Space Exploration & Schedule Fuzzer (`lifecycle.rs`)
 
-- **Exhaustive BFS on production `Slot::step`**: explores **1,428** canonical states and **18,511** transitions across interleaved leases, `401`s, rotating/non-rotating refreshes, `invalid_grant`, transient errors, watchdog panics, disk persist ok/fail, handshakes, and revocations with **0** violations (`468` `active_no_refresh` states, `1,177` watchdog recoveries, `1,438` persist failures, `11,754` displaced/orphan revokes, and `18,511` token conservation checks).
-- **Multi-seed schedule fuzzer**: **10 seeds × 1,000 steps** (`10,000` steps) asserting singleflight, persist-before-publish, disk telescope integrity, and token conservation at every step with **0** violations.
+- **Bounded exhaustive BFS state-space exploration over the production `Slot::step`**: explores **9,937** canonical states and **129,378** transitions across interleaved leases, `401`s, rotating/non-rotating refreshes, `invalid_grant`, transient errors, watchdog timeouts/panics, post-watchdog late refresh completions, disk persist ok/fail, epoch-fenced stale writes, handshakes (including cross-issuer and refreshless grants), and revocations with **0** violations (`2,208` `active_no_refresh` states, `288` `visited_issuer2_granted` states, `1,293` `visited_refreshless_handshake_committed` commits, `7,033` watchdog recoveries, `3,168` post-watchdog same-epoch refresh recoveries, `16,397` persist failures, `8,205` epoch-fenced stale writes rejected, `1,888` same-issuer silent drops, `55,061` displaced/orphan revokes, and `129,378` token conservation & disk consistency checks).
+- **Multi-seed schedule fuzzer**: **10 seeds × 1,000 steps** (`10,000` steps) asserting singleflight, persist-before-publish, disk epoch fencing & telescope integrity, and token conservation at every step with **0** violations.
 
 ### Refresh Liveness, Write Ordering & `SealedFile<T>` (`runtime.rs`, `chain.rs`, `sealed.rs`)
 
 | Stage | Stored Data | Survives `revoke` / `invalid_grant` | Dropped On |
 |---|---|---|---|
-| Stage 1 | `endpoints` (pinned URLs + issuer) | Yes | `binding_hash` change (incl. `extra_auth_params`) or confirmed re-discovery |
-| Stage 2 | `registration` (RFC 7591 `client_id`) | Yes | `binding_hash` change or endpoint change |
+| Stage 1 | `endpoints` (pinned URLs + issuer) | Yes | `binding_hash` change (incl. `extra_auth_params`) or atomic replacement on handshake commit |
+| Stage 2 | `registration` (RFC 7591 `client_id`) | Yes | `binding_hash` change or atomic replacement on handshake commit |
 | Stage 3 | `grant` (`access`, optional `refresh`, expiry) | No (cleared identically) | `revoke()`, `invalid_grant`, or `binding_hash` change |
 
-- **Watchdog liveness & SIGTERM drain**: detached `tokio::spawn` refresh tasks carry a 45s `Watchdog` timeout and an RAII `RefreshGuard` that releases the slot on panic/abort; `ShutdownHandle::drain(15s)` lets in-flight refreshes finish persisting on `SIGTERM`/`SIGINT`.
-- **Asymmetric persist ordering**: grant commits persist via `tokio::task::spawn_blocking` before publishing. On refresh persist failure, the new access token is marked immediately expired (never served) while retaining any surviving refresh token under deterministic exponential backoff (`5s`–`300s`); on handshake persist failure, the new grant is rejected and handed to RFC 7009 revocation. On `revoke()` or `invalid_grant`, `epoch` increments and Stage 3 clears first, followed by persist and best-effort RFC 7009 revocation (which still runs if disk persist fails).
+- **Watchdog liveness, post-watchdog recovery & SIGTERM drain**: detached `tokio::spawn` tasks increment `in_flight` via pre-spawn `InFlightGuard` before spawning; refresh tasks carry a 45s `Watchdog` timeout and RAII `RefreshGuard` (releasing the slot on panic/abort), and same-epoch `RefreshHttpDone` arriving after a lazy `check_watchdog` timeout is accepted cleanly (`Ok` stages persist, `InvalidGrant` clears Stage 3, `Transient` restores the refresh token without double-incrementing backoff). Operator `complete`, `revoke`, `logout`, and initial Stage 1/2 persists also run in tracked detached tasks so browser disconnects never cancel persistence or RFC 7009 revocation and `ShutdownHandle::drain(15s)` waits for them on `SIGTERM`/`SIGINT`.
+- **Epoch-fenced asymmetric persist ordering**: every `Effect::Persist` carries its post-commit `(epoch, txn)` fence (`HandshakeCommit` uses `epoch + 1`; `Revoke` / `InvalidGrant` bump `epoch` first); `VaultStore::save_record` rejects `(epoch, txn) <= last_written` (`Ok(false)`) so an older-epoch refresh can never overwrite a newer login or revocation on disk even with a larger `txn`, and rolls back `VaultInner.snap` and `last_written` (and `session_epoch`) on `file.save` error. Grant commits persist via `tokio::task::spawn_blocking` before publishing. On refresh persist failure, the new access token is marked immediately expired (never served) while retaining any surviving refresh token under deterministic exponential backoff (`5s`–`300s`); on handshake persist failure, the new grant is rejected and handed to RFC 7009 revocation unless a live same-grant-scope grant already exists. On `revoke()` or `invalid_grant`, `epoch` increments and Stage 3 clears first, followed by persist and best-effort RFC 7009 revocation (which still runs if disk persist fails).
 - **Single AEAD vault (`SealedFile<T>`)**: `"OBV1" || nonce24 || XChaCha20-Poly1305(json, AAD = "oauth-broker/vault/v2")`, `VAULT_VERSION = 2`. Fails closed on version mismatch, preserves unknown/unconfigured records on disk, checks `0700` dir and `0600` files via `fstat` on both read and write (`state.sealed` and `vault.lock`), enforces `symlink_metadata` + `O_NOFOLLOW` (`compile_error!` on unknown Unix arch), holds exclusive `File::try_lock`, and commits via `tmp -> fsync -> rename -> dir fsync`.
-- **Overflow-safe expiry**: `BoundedExpiry` clamps `expires_in` to `MAX_EXPIRY_SECS` (10 years) and adds to monotonic `Instant` via `checked_add` (`safe_mono_add`), so `u64::MAX` never panics.
+- **Overflow-safe expiry**: `clamp_token_lifetime_secs` clamps token `expires_in` to `1..=MAX_EXPIRY_SECS` (preventing `0`-second refresh tight loops and 10-year ceiling overflow), `clamp_expiry_secs` bounds durations/hydrated remaining times to `0..=MAX_EXPIRY_SECS`, and `safe_mono_add` adds to monotonic `Instant` via `checked_add`, so `u64::MAX` never panics.
 
 ### Proxy Status Separation, Replay & `PermitBody` (`pipeline.rs`, `outbound.rs`, `runtime.rs`)
 
@@ -122,7 +122,7 @@ Four `compile_fail` doctests in `crates/broker-core/src/lib.rs` run under `cargo
 
 ### Operator `AuthGate`, CSRF, Cookies & Discovery (`secret.rs`, `oauth.rs`, `ui.rs`)
 
-- **Non-DoS `AuthGate`**: verifies the operator token (`>= 32 bytes`) constant-time **first**, then applies a 10-failures / 60s sliding window across both `POST /login` and `GET /api/status` so brute-force traffic cannot lock out the operator.
+- **Verify-first `AuthGate`**: verifies valid operator tokens (`>= 32 bytes`) in constant time **before** checking the 10-failures / 60s sliding window across both `POST /login` and `GET /api/status`. This prevents unauthenticated traffic from locking out the operator; brute-force resistance relies on the 32-byte minimum token length together with rate-limited (`429`) error responses on invalid attempts.
 - **Revocable vault-backed sessions**: `v1.<epoch>.<exp>.<sig>` signed with a vault-persisted random 32-byte `session_key` (30d TTL, `__Host-broker_session` + `Secure` over HTTPS). `POST /logout` increments and persists `session_epoch`, immediately revoking all active sessions.
 - **UI & discovery guards**: always-on `Host` validation (all UI routes except `/healthz`), fail-closed `Origin` + `Sec-Fetch-Site` on `POST`, multi-cookie shadowing resistance (iterates all matching `Cookie:` values), flow-cookie TTL refresh, subpath `public_base_url` mounting, zero-JS `maud` HTML with strict CSP, non-destructive `PendingTable` (8/cred, 128 global), interactive-only RFC 9728/8414/OIDC discovery with SHA-256 fingerprint confirmation, mandatory PKCE `S256`, and strict RFC 9207 `iss` exact equality.
 

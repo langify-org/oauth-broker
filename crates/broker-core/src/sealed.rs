@@ -1,11 +1,8 @@
-#![allow(dead_code)] // Stage 1 foundation consumed by Stage 2 runtime/vault modules.
-
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::marker::PhantomData;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -267,17 +264,6 @@ impl<T> SealedFile<T> {
             .and_then(|d| d.sync_all())
             .map_err(io_err(&self.dir))
     }
-
-    pub(crate) async fn save_blocking(vault: Arc<Mutex<Self>>, value: T) -> Result<(), SealedError>
-    where
-        T: Serialize + Send + 'static,
-    {
-        tokio::task::spawn_blocking(move || {
-            vault.lock().unwrap_or_else(|e| e.into_inner()).save(&value)
-        })
-        .await
-        .map_err(|e| SealedError::Join(e.to_string()))?
-    }
 }
 
 fn decrypt_json<T: DeserializeOwned>(
@@ -321,23 +307,20 @@ mod tests {
         parse_vault_key(&[byte; 32]).unwrap()
     }
 
-    #[tokio::test]
-    async fn roundtrip_save_blocking_and_reopen() {
+    #[test]
+    fn roundtrip_save_and_reopen() {
         let tmp = tempdir().unwrap();
         let vault_dir = tmp.path().join("vault");
         let key = test_key(0x5a);
 
-        let (vault, initial) = SealedFile::<DummyState>::open(vault_dir.clone(), &key).unwrap();
+        let (mut vault, initial) = SealedFile::<DummyState>::open(vault_dir.clone(), &key).unwrap();
         assert!(initial.is_none());
-        let shared = Arc::new(Mutex::new(vault));
         let st = DummyState {
             epoch: 7,
             note: "hello".into(),
         };
-        SealedFile::save_blocking(Arc::clone(&shared), st.clone())
-            .await
-            .unwrap();
-        drop(shared);
+        vault.save(&st).unwrap();
+        drop(vault);
 
         let (_vault2, loaded) = SealedFile::<DummyState>::open(vault_dir, &key).unwrap();
         assert_eq!(loaded, Some(st));

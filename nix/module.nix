@@ -128,10 +128,9 @@ in
         NoNewPrivileges = true;
         CapabilityBoundingSet = "";
         AmbientCapabilities = "";
-        ProtectProc = "invisible";
-        ProcSubset = "pid";
         SystemCallArchitectures = "native";
       } // lib.mapAttrs (_: lib.mkDefault) {
+        ProtectProc = "invisible"; ProcSubset = "pid";
         PrivateTmp = true; PrivateDevices = true; ProtectSystem = "strict"; ProtectHome = true;
         ProtectKernelTunables = true; ProtectKernelModules = true; ProtectKernelLogs = true;
         ProtectControlGroups = true; ProtectClock = true; ProtectHostname = true;

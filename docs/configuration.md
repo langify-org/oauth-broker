@@ -114,10 +114,10 @@ Required non-empty map matched longest-prefix-first on path-segment boundaries (
 | Field | Type | Default | Constraints |
 |---|---|---|---|
 | `credential` | string | *(required)* | Must match an ID in `[credentials]` |
-| `upstream` | `OutboundUrl` | *(required)* | Target base URL (clean path); matched prefix is rewritten via `CleanPath` while preserving query strings |
+| `upstream` | `OutboundUrl` | *(required)* | Target base URL (clean path, no query string); matched prefix is rewritten via `CleanPath` preserving trailing slashes and request query strings |
 | `extra_headers` | table | `{}` | Static non-secret headers; forbids `Host`, `Authorization`, `Cookie`, `Content-Length`, hop-by-hop headers, and colliding with the credential's `InjectAs.header` |
 
-Route `<prefix>` must start with `/`, omit trailing `/` (except `"/"`), pass `CleanPath` (no `.`, `..`, `%2e%2e`, `//`, `\`, `?`, `#`, whitespace, or control chars), and cannot equal or sit under `/healthz`.
+Route `<prefix>` must start with `/`, omit trailing `/` (except `"/"`), pass `CleanPath` (rejecting `//`, `.`, `..`, `%2e%2e`, `..;`, `\`, `%2f`, `%5c`, `%00`, `?`, `#`, whitespace, and control chars), and cannot equal or sit under `/healthz`.
 
 ### Complete `config.toml` Example
 
@@ -181,8 +181,8 @@ When `ui.public_base_url` includes a subpath (e.g. `/broker`), all UI and `/api/
 | `proxy_listen` | `GET /healthz` | None | `200 OK` JSON `{"status":"ok"}` |
 | `proxy_listen` | `/*` | Client Bearer (checked before routing) + route allowlist | Streaming reverse proxy (`401` inbound auth only; `400` bad `CleanPath`; `403` scope; `404` unmatched route; `405` `TRACE`/`CONNECT`; `304` passed through; `503` needs login / streaming refresh / busy; `502` upstream error / `301`–`308` redirect / unrecovered `401`) |
 | `ui_listen` | `GET /healthz` | None | `200 OK` JSON `{"status":"ok"}` |
-| `ui_listen` | `GET /api/status` | `Host` + (session cookie OR operator Bearer via non-DoS `AuthGate` rate limiter OR unauth loopback) | `200 OK` secret-free JSON (`429` + `Retry-After: 60` if rate-limited; `credentials[]` with `id`, `kind`, `routes`, `state`, `expires_at`, `has_refresh_token`, `has_dcr_registration`, `pinned_endpoints`, `last_error`, `backoff_active`, `manual_paste`) |
-| `ui_listen` | `GET /login`, `POST /login` | `Host` (+ `Origin`/`Sec-Fetch-Site` on `POST`) | Operator login (verify-first constant-time check + 10 fails/60s rate limit) issuing 30d revocable session cookie (`__Host-broker_session` on HTTPS, `broker_session` on loopback HTTP) |
+| `ui_listen` | `GET /api/status` | `Host` + (session cookie OR operator Bearer via verify-first `AuthGate` rate limiter OR unauth loopback) | `200 OK` secret-free JSON (`429` + `Retry-After: 60` if rate-limited; `credentials[]` with `id`, `kind`, `routes`, `state`, `expires_at`, `has_refresh_token`, `has_dcr_registration`, `pinned_endpoints`, `last_error`, `backoff_active`, `manual_paste`) |
+| `ui_listen` | `GET /login`, `POST /login` | `Host` (+ `Origin`/`Sec-Fetch-Site` on `POST`) | Operator login (verify-first constant-time check before 10 fails/60s failure window) issuing 30d revocable session cookie (`__Host-broker_session` on HTTPS, `broker_session` on loopback HTTP) |
 | `ui_listen` | `POST /logout` | `Host` + `Origin`/`Sec-Fetch-Site` | Increments and persists `session_epoch` in the vault (revoking **all** active sessions immediately) and expires the browser session cookie (`Max-Age=0`) |
 | `ui_listen` | `GET /` | `Host` + browser session | Zero-JS HTML credential dashboard |
 | `ui_listen` | `POST /auth/start/{id}` | `Host` + `Origin`/`Sec-Fetch-Site` + session | Interactive discovery, confirmation screen (on first/changed endpoints), DCR, flow cookie (`__Host-broker_flow` on HTTPS, `broker_flow` on loopback HTTP; 15m TTL refreshed on reuse) + redirect or manual-paste form |
@@ -211,6 +211,6 @@ Module safeguards:
 - **Build-time check**: runs `oauth-broker check --config ... --offline` while building `/etc/oauth-broker/config.toml`.
 - **Eval-time assertions**: rejects `/nix/store/` paths or Nix path literals on all `credentials`, `encryptedCredentials`, `stateDir`, `storage.dir`, and `*_file` keys, and blocks `storage.key_file` inside `storage.dir`.
 - **Directory ordering & namespace safety**: manages `/var/lib/*` state/vault directories via `StateDirectory=` (`0700`), orders non-`/var/lib` `stateDir`/`storage.dir` units after/wants `systemd-tmpfiles-setup.service`, and sets `ReadWritePaths = [ "-${storage.dir}" ]` so initial switches never hit `226/NAMESPACE`.
-- **Systemd hardening**: non-`mkDefault` core hardening (`MemorySwapMax = 0`, `LimitCORE = 0`, `UMask = "0077"`, `NoNewPrivileges = true`, `CapabilityBoundingSet = ""`, `AmbientCapabilities = ""`, `ProtectProc = "invisible"`, `ProcSubset = "pid"`, `SystemCallArchitectures = "native"`) plus `lib.mkDefault` container-adaptable sandboxing (`ProtectSystem = "strict"`, `ProtectHome = true`, `MemoryDenyWriteExecute = true`, `RestrictAddressFamilies`, syscall filters).
+- **Systemd hardening**: non-`mkDefault` core hardening (`MemorySwapMax = 0`, `LimitCORE = 0`, `UMask = "0077"`, `NoNewPrivileges = true`, `CapabilityBoundingSet = ""`, `AmbientCapabilities = ""`, `SystemCallArchitectures = "native"`) plus `lib.mkDefault` container-adaptable sandboxing (`ProtectProc = "invisible"`, `ProcSubset = "pid"`, `ProtectSystem = "strict"`, `ProtectHome = true`, `MemoryDenyWriteExecute = true`, `RestrictAddressFamilies`, syscall filters) so unprivileged Incus LXC containers can override proc/mount sandboxing cleanly if needed.
 
 See [`examples/homelab-mcp-gateway.nix`](../examples/homelab-mcp-gateway.nix) for a full multi-provider NixOS deployment example (using MCP servers as sample consumers over a Tailnet).

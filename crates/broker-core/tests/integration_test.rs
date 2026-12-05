@@ -55,6 +55,9 @@ struct MockAsState {
     refresh_entered: Arc<Notify>,
     refresh_release: Arc<Notify>,
     hold_refresh: Arc<AtomicBool>,
+    revoke_entered: Arc<Notify>,
+    revoke_release: Arc<Notify>,
+    hold_revoke: Arc<AtomicBool>,
 }
 
 impl MockAsState {
@@ -76,6 +79,9 @@ impl MockAsState {
             refresh_entered: Arc::new(Notify::new()),
             refresh_release: Arc::new(Notify::new()),
             hold_refresh: Arc::new(AtomicBool::new(false)),
+            revoke_entered: Arc::new(Notify::new()),
+            revoke_release: Arc::new(Notify::new()),
+            hold_revoke: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -215,6 +221,10 @@ async fn as_revoke(
     State(st): State<MockAsState>,
     Form(form): Form<BTreeMap<String, String>>,
 ) -> StatusCode {
+    if st.hold_revoke.load(Ordering::SeqCst) {
+        st.revoke_entered.notify_waiters();
+        st.revoke_release.notified().await;
+    }
     let tok = form.get("token").cloned().unwrap_or_default();
     let hint = form.get("token_type_hint").cloned().unwrap_or_default();
     st.revoked_tokens.lock().unwrap().push((hint, tok));
@@ -494,13 +504,16 @@ async fn h1_l1_m4_path_traversal_unauth_401_and_status_codes() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(r.headers().get(header::WWW_AUTHENTICATE).unwrap(), "Bearer");
 
-    // H1: Encoded traversal / separator variants ALL rejected 400 and NEVER reach upstream.
+    // H1 / N-M3 / N-L1: Encoded traversal, `..;`, `//`, separator variants ALL rejected 400.
     for bad in [
         "/svc/%2e%2e/secret",
         "/svc/.%2E/secret",
         "/svc/%2e./secret",
         "/svc/..%5csecret",
         "/svc/a%2fb",
+        "/svc/..;/secret",
+        "/svc/.;/secret",
+        "/svc//foo",
     ] {
         let r = dp.handle(authed_get(bad)).await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST, "failed for {bad}");
@@ -514,11 +527,19 @@ async fn h1_l1_m4_path_traversal_unauth_401_and_status_codes() {
     assert_eq!(s302, StatusCode::BAD_GATEWAY);
     assert_eq!(j302["error"], "upstream_redirect");
 
-    // Normal 200 strips upstream Set-Cookie and joins path cleanly under /api/v1.
+    // Normal 200 strips upstream Set-Cookie and preserves trailing slashes under /api/v1.
     let (s200, h200, j200) = resp_json(dp.handle(authed_get("/svc/items/7")).await).await;
     assert_eq!(s200, StatusCode::OK);
     assert!(!h200.contains_key(header::SET_COOKIE));
     assert_eq!(j200["path"], "/api/v1/items/7");
+
+    let (s_slash, _, j_slash) = resp_json(dp.handle(authed_get("/svc/users/")).await).await;
+    assert_eq!(s_slash, StatusCode::OK);
+    assert_eq!(j_slash["path"], "/api/v1/users/");
+
+    let (s_root_slash, _, j_root_slash) = resp_json(dp.handle(authed_get("/svc/")).await).await;
+    assert_eq!(s_root_slash, StatusCode::OK);
+    assert_eq!(j_root_slash["path"], "/api/v1/");
 }
 
 #[tokio::test]
@@ -593,13 +614,13 @@ async fn m1_watchdog_recovers_wedged_refresh_slot_cleanly() {
     let (up_st, up_addr) = spawn_mock_upstream().await;
     let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
     let (dp, op, _) = fix.open();
-    dp.set_refresh_timeout(Duration::from_millis(200));
+    dp.set_refresh_timeout(Duration::from_secs(1));
 
     let (_, proof) = op.login(OP_TOKEN).unwrap();
     let id = CredentialId::from_str("oauth").unwrap();
     complete_dcr_login(&op, &proof, &as_st, &id).await;
 
-    // Make refresh hang for 5s (well past 200ms watchdog) and trigger 401 replay.
+    // Make refresh hang for 5s (well past 1s watchdog) and trigger 401 replay.
     as_st.refresh_delay_ms.store(5_000, Ordering::SeqCst);
     *up_st.reject_first_token.lock().unwrap() = Some("acc-2".into());
 
@@ -627,24 +648,33 @@ async fn m2_revoke_during_non_rotating_refresh_and_relogin_supersede_revoke() {
     let (_, proof) = op.login(OP_TOKEN).unwrap();
     let id = CredentialId::from_str("oauth").unwrap();
 
-    // Login #1 -> acc-2, ref-2.
+    // Login #1 -> acc-2, ref-2 (v1 /token, dcr-client-1).
     complete_dcr_login(&op, &proof, &as_st, &id).await;
-    // Re-login #2 without revoking -> MUST revoke acc-2 and ref-2!
+    // N-H1: Same-issuer re-login #2 -> acc-4, ref-4 MUST NOT RFC 7009 revoke acc-2/ref-2
+    // (protects grant-wide revocation providers like Google from self-revoking the new grant!).
+    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    assert!(
+        as_st.revoked_tokens.lock().unwrap().is_empty(),
+        "same-issuer re-login must not self-revoke superseded grant"
+    );
+
+    // Cross-issuer re-login #3 (new token_endpoint /token-v2 & new DCR client) -> MUST RFC 7009 revoke acc-4 & ref-4!
+    as_st.alt_token_path.store(true, Ordering::SeqCst);
     complete_dcr_login(&op, &proof, &as_st, &id).await;
     {
         let revoked = as_st.revoked_tokens.lock().unwrap();
         assert!(revoked
             .iter()
-            .any(|(h, t)| h == "refresh_token" && t == "ref-2"));
+            .any(|(h, t)| h == "refresh_token" && t == "ref-4"));
         assert!(revoked
             .iter()
-            .any(|(h, t)| h == "access_token" && t == "acc-2"));
+            .any(|(h, t)| h == "access_token" && t == "acc-4"));
     }
     as_st.revoked_tokens.lock().unwrap().clear();
 
-    // Now pause a non-rotating refresh (acc-4 / ref-4), revoke while refresh is in-flight!
+    // Now pause a non-rotating refresh (acc-6 / ref-6), revoke while refresh is in-flight!
     as_st.hold_refresh.store(true, Ordering::SeqCst);
-    *up_st.reject_first_token.lock().unwrap() = Some("acc-4".into());
+    *up_st.reject_first_token.lock().unwrap() = Some("acc-6".into());
 
     let dp_clone = dp.clone();
     let req_task = tokio::spawn(async move { dp_clone.handle(authed_get("/svc/wait")).await });
@@ -652,7 +682,7 @@ async fn m2_revoke_during_non_rotating_refresh_and_relogin_supersede_revoke() {
 
     // Revoke while refresh HTTP is still paused.
     op.revoke(&proof, &id).await.unwrap();
-    // Release the paused non-rotating refresh -> orphan must revoke BOTH new access AND kept ref-4!
+    // Release the paused non-rotating refresh -> orphan must revoke BOTH new access AND kept ref-6!
     as_st.refresh_release.notify_waiters();
     let _ = req_task.await.unwrap();
     shutdown.drain(Duration::from_secs(5)).await;
@@ -661,8 +691,14 @@ async fn m2_revoke_during_non_rotating_refresh_and_relogin_supersede_revoke() {
     assert!(
         revoked
             .iter()
-            .any(|(h, t)| h == "refresh_token" && t == "ref-4"),
-        "expected kept non-rotating refresh ref-4 to be revoked: {revoked:?}"
+            .any(|(h, t)| h == "access_token" && t == "acc-6"),
+        "expected explicit revoke of live access acc-6: {revoked:?}"
+    );
+    assert!(
+        revoked
+            .iter()
+            .any(|(h, t)| h == "refresh_token" && t == "ref-6"),
+        "expected kept non-rotating refresh ref-6 to be revoked: {revoked:?}"
     );
     assert!(
         revoked
@@ -989,4 +1025,49 @@ upstream = "http://{up_addr}/v2"
         op.begin(&proof, &api_id, &flow, None).await,
         Err(broker_core::OperatorError::NotOAuthCredential(_))
     ));
+}
+
+#[tokio::test]
+async fn n_m2_cancelled_operator_revoke_still_persists_and_drains_cleanly() {
+    let (as_st, _) = spawn_mock_as().await;
+    let (_, up_addr) = spawn_mock_upstream().await;
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
+    let id = CredentialId::from_str("oauth").unwrap();
+
+    {
+        let (_dp, op, shutdown) = fix.open();
+        let (_, proof) = op.login(OP_TOKEN).unwrap();
+        complete_dcr_login(&op, &proof, &as_st, &id).await;
+
+        // Pause /revoke and cancel the caller's revoke() future mid-flight (browser disconnect).
+        as_st.hold_revoke.store(true, Ordering::SeqCst);
+        let op_clone = op.clone();
+        let id_clone = id.clone();
+        let caller = tokio::spawn(async move {
+            let _ = op_clone.revoke(&proof, &id_clone).await;
+        });
+        as_st.revoke_entered.notified().await;
+        caller.abort();
+        let _ = caller.await;
+
+        // Release /revoke and drain -> detached task MUST finish both revokes & disk persist!
+        as_st.hold_revoke.store(false, Ordering::SeqCst);
+        as_st.revoke_release.notify_waiters();
+        shutdown.drain(Duration::from_secs(5)).await;
+
+        let revoked = as_st.revoked_tokens.lock().unwrap();
+        assert_eq!(
+            revoked.len(),
+            2,
+            "expected both tokens revoked: {revoked:?}"
+        );
+    }
+
+    // Reopen vault from disk: grant MUST remain cleared!
+    let (_dp2, op2, _) = fix.open();
+    let (_, proof2) = op2.login(OP_TOKEN).unwrap();
+    assert_eq!(
+        op2.status(&proof2).credentials[0].state,
+        CredentialStateKind::NeedsLogin
+    );
 }

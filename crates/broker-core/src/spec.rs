@@ -73,13 +73,11 @@ pub struct Parsed;
 impl Phase for Parsed {
     type Secret = SecretPath;
 }
-#[allow(dead_code)] // Consumed by Stage 2 runtime.
 #[derive(Debug)]
 pub(crate) struct Loaded;
 impl Phase for Loaded {
     type Secret = LoadedSecret;
 }
-#[allow(dead_code)] // Consumed by Stage 2 runtime.
 #[derive(Debug)]
 pub(crate) enum LoadedSecret {
     VaultKey(VaultKey),
@@ -634,6 +632,10 @@ impl Spec<Parsed> {
             let cred = self.credentials.get(&route.credential).ok_or_else(|| {
                 ConfigError::Invalid(format!("routes.{prefix}: unknown credential"))
             })?;
+            ensure(
+                route.upstream.as_url().query().is_none(),
+                format!("routes.{prefix}: upstream URL must not contain a query string"),
+            )?;
             CleanPath::parse(route.upstream.as_url().path()).map_err(|e| {
                 ConfigError::Invalid(format!("routes.{prefix}: bad upstream path: {e}"))
             })?;
@@ -676,7 +678,6 @@ impl Spec<Parsed> {
         Ok(())
     }
 
-    #[allow(dead_code)] // Consumed by Stage 2 runtime startup.
     pub(crate) fn load(self, creds_dir: Option<&Path>) -> Result<Spec<Loaded>, ConfigError> {
         self.validate(creds_dir)?;
         load_secrets(&self, creds_dir)
@@ -1056,6 +1057,13 @@ upstream = "https://api.example.com/v1"
         )
         .unwrap();
         assert!(bad_client.validate(None).is_err());
+
+        // Upstream URLs with query strings are rejected (N-L8).
+        let mut s = sample();
+        let p = RoutePrefix::from_str("/static").unwrap();
+        s.routes.get_mut(&p).unwrap().upstream =
+            OutboundUrl::from_str("https://static.example.com/api?tenant=1").unwrap();
+        assert!(s.validate(None).is_err());
     }
 
     #[test]

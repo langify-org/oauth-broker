@@ -423,7 +423,7 @@ mod tests {
 
     fn test_routes() -> Vec<RouteEntry> {
         vec![RouteEntry {
-            prefix: RoutePrefix::from_str("/api").unwrap(),
+            prefix: RoutePrefix::from_str("/svc").unwrap(),
             credential: CredentialId::from_str("cred").unwrap(),
             upstream: OutboundUrl::from_str("https://up.example.com/base").unwrap(),
             upstream_base_path: CleanPath::parse("/base").unwrap(),
@@ -453,7 +453,7 @@ mod tests {
                 Request::builder()
                     .method(Method::TRACE)
                     .header(header::AUTHORIZATION, format!("Bearer {tok}"))
-                    .uri("/api/ok")
+                    .uri("/svc/ok")
                     .body(())
                     .unwrap()
             )
@@ -462,10 +462,13 @@ mod tests {
             Some(Pre::MethodNotAllowed)
         );
         for bad in [
-            "/api/%2e%2e/secret",
-            "/api/.%2E/x",
-            "/api/%2e./x",
-            "/api/a%2fb",
+            "/svc/%2e%2e/secret",
+            "/svc/.%2E/x",
+            "/svc/%2e./x",
+            "/svc/a%2fb",
+            "/svc/..;/secret",
+            "/svc/.;/secret",
+            "/svc//foo",
         ] {
             let r = Request::builder()
                 .header(header::AUTHORIZATION, format!("Bearer {tok}"))
@@ -478,8 +481,28 @@ mod tests {
                     .unwrap()
                     .route(&routes, &acl)
                     .err(),
-                Some(Pre::BadPath)
+                Some(Pre::BadPath),
+                "expected 400 BadPath for {bad}"
             );
+        }
+        for (req_uri, expected_target) in [
+            ("/svc/users/", "https://up.example.com/base/users/"),
+            ("/svc/", "https://up.example.com/base/"),
+            ("/svc", "https://up.example.com/base"),
+        ] {
+            let r = Request::builder()
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .uri(req_uri)
+                .body(())
+                .unwrap();
+            let armed = Req::from_http(r)
+                .authenticate(&verifier)
+                .unwrap()
+                .route(&routes, &acl)
+                .unwrap()
+                .arm()
+                .unwrap();
+            assert_eq!(armed.target.as_str(), expected_target);
         }
         let r = Request::builder()
             .header(header::AUTHORIZATION, format!("Bearer {tok}"))
@@ -490,7 +513,7 @@ mod tests {
             .header("x-forwarded-custom", "drop")
             .header(header::FORWARDED, "for=1.2.3.4")
             .header("x-keep", "yes")
-            .uri("/api/items/42?a=1")
+            .uri("/svc/items/42?a=1")
             .body(())
             .unwrap();
         let armed = Req::from_http(r)

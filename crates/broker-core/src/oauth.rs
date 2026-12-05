@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use crate::chain::{Displaced, PinnedEndpoints, RegisteredClient};
 use crate::lifecycle::{OAuthTokens, RefreshHttpOutcome};
 use crate::outbound::{OutboundClient, OutboundError};
-use crate::refined::{clamp_expiry_secs, OutboundUrl};
+use crate::refined::{clamp_token_lifetime_secs, OutboundUrl};
 use crate::secret::{
     random_urlsafe, Access, Client, ExposeWitness, Pkce, Refresh, Secret, SecretError,
 };
@@ -497,7 +497,7 @@ fn parse_token(st: StatusCode, bytes: &Bytes) -> Result<OAuthTokens, OAuthError>
             .refresh_token
             .filter(|s| !s.is_empty())
             .map(|s| Secret::<Refresh>::new(Zeroizing::new(s))),
-        expires_in: p.expires_in.map(clamp_expiry_secs),
+        expires_in: p.expires_in.map(clamp_token_lifetime_secs),
     })
 }
 
@@ -560,6 +560,12 @@ mod tests {
         assert_eq!(
             parse_token(StatusCode::OK, &body).unwrap().expires_in,
             Some(MAX_EXPIRY_SECS)
+        );
+        let body_zero =
+            Bytes::from_static(br#"{"access_token":"tok","token_type":"Bearer","expires_in":0}"#);
+        assert_eq!(
+            parse_token(StatusCode::OK, &body_zero).unwrap().expires_in,
+            Some(1)
         );
         let sub = OutboundUrl::from_str("https://idp.example.com/tenant").unwrap();
         assert!(

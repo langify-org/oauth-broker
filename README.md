@@ -7,12 +7,12 @@ It has zero protocol-specific coupling beyond HTTP and OAuth 2.1, so any HTTP AP
 
 ## Key Features
 
-- **OAuth 2.1 lifecycle**: RFC 9728/8414/OIDC interactive-only discovery with endpoint pinning, RFC 7591 Dynamic Client Registration (DCR), mandatory PKCE S256, strict RFC 9207 `iss` verification, and RFC 7009 revocation for every displaced or orphaned token.
-- **Resilient token dispensing**: detached cancel-safe singleflight refresh with 45s watchdog recovery and SIGTERM drain, stale-while-revalidate, bounded 1× reactive `401` replay (`<= 64 KiB` bodies), overflow-safe expiry clamping, and N:1 credential sharing across routes.
-- **Scoped streaming reverse proxy**: authenticate-before-route Bearer verification, algebraic `CleanPath` traversal rejection (`400`), per-client route allowlists, custom static header injection (`InjectAs`), compile-time 401-free post-auth responses, `304` passthrough (`301/302/303/307/308 -> 502`), and semaphore-bounded HTTP/SSE streaming (`PermitBody`).
-- **Single AEAD vault**: all OAuth state encrypted at rest in `<storage.dir>/state.sealed` (`OBV1`, `XChaCha20-Poly1305`, `0700`/`0600` enforced on read and write, `O_NOFOLLOW`, exclusive `vault.lock`, `spawn_blocking` atomic rename, fail-closed version check) with no inline secrets in `config.toml`.
-- **Zero-JS operator UI & JSON status**: fail-closed auth (`operator_token_file >= 32 bytes` or loopback-only unauthenticated mode), verify-first non-DoS rate limiting across `/login` and `/api/status`, vault-backed revocable session cookies (`POST /logout` bumps `session_epoch`), Host + Origin/Sec-Fetch-Site CSRF guards, subpath `public_base_url`, and manual-paste loopback callback support.
-- **2-crate security firewall**: `#![forbid(unsafe_code)]`, secret opacity inside `broker-core`, `&SessionProof` capability enforcement, compile-time checked 16-cell `lease` / `view_state` tables, and a 1,428-state bisimilar BFS model checker over production `Slot::step`.
+- **OAuth 2.1 lifecycle**: RFC 9728/8414/OIDC interactive-only discovery with endpoint pinning, RFC 7591 Dynamic Client Registration (DCR), mandatory PKCE S256, strict RFC 9207 `iss` verification, and best-effort RFC 7009 revocation for explicit revocations, `invalid_grant`, cross-issuer switches, and stale-epoch orphans (same-issuer re-login drops superseded tokens without RFC 7009 to avoid RFC 7009 §2.1 grant-wide self-revocation on providers like Google).
+- **Resilient token dispensing**: detached cancel-safe singleflight refresh with 45s watchdog recovery, post-watchdog same-epoch refresh recovery, and SIGTERM drain (also covering detached operator persistence/revocation), stale-while-revalidate, bounded 1× reactive `401` replay (`<= 64 KiB` bodies), overflow-safe expiry clamping (`1..=MAX_EXPIRY_SECS`), and N:1 credential sharing across routes.
+- **Scoped streaming reverse proxy**: authenticate-before-route Bearer verification, `CleanPath` traversal rejection (`400`; preserves trailing slashes while rejecting `//`, `.`, `..`, `%2e%2e`, `..;`, `\`, `%2f`, `%5c`, `%00`), per-client route allowlists, custom static header injection (`InjectAs`), `401`-free `Post` error enum (with upstream `401` mapped to `502` at runtime), `304` passthrough (`301/302/303/307/308 -> 502`), and semaphore-bounded HTTP/SSE streaming (`PermitBody`).
+- **Single AEAD vault**: all OAuth state encrypted at rest in `<storage.dir>/state.sealed` (`OBV1`, `XChaCha20-Poly1305`, `0700`/`0600` enforced on read and write, `O_NOFOLLOW`, exclusive `vault.lock`, `spawn_blocking` atomic rename, epoch-fenced `(epoch, txn)` writes with rollback on save error, fail-closed version check) with no inline secrets in `config.toml`.
+- **Zero-JS operator UI & JSON status**: fail-closed auth (`operator_token_file >= 32 bytes` or loopback-only unauthenticated mode), verify-first non-lockout rate limiting across `/login` and `/api/status`, vault-backed revocable session cookies (`POST /logout` bumps `session_epoch`), Host + Origin/Sec-Fetch-Site CSRF guards, subpath `public_base_url`, and manual-paste loopback callback support.
+- **2-crate security firewall**: `#![forbid(unsafe_code)]`, secret opacity inside `broker-core`, `&SessionProof` capability enforcement, compile-time checked 16-cell `lease` / `view_state` tables, and a 9,937-state bounded exhaustive BFS state-space exploration over the production `Slot::step`.
 
 ## Architecture Overview
 
@@ -33,7 +33,7 @@ API / Agent Clients                                    Operator Browser / CLI
 +----------------------------------------------------------------------------------+
 | broker-core (lib TCB: private secret/sealed/chain/lifecycle/pipeline/oauth/...)  |
 |   Dataplane                    |   Operator (&SessionProof required)             |
-|   - Req<Raw->Authed->Routed>   |   - AuthGate (non-DoS 10/60s + revocable epoch) |
+|   - Req<Raw->Authed->Routed>   |   - AuthGate (verify-first 10/60s + epoch)      |
 |   - CleanPath & 401-free Post  |   - interactive discovery + confirm + DCR       |
 |   - Slot::step + PermitBody    |   - PKCE S256 callback / manual paste / revoke  |
 |   - rustls streaming forward   |   - secret-free StatusReport                    |
@@ -119,7 +119,7 @@ services.oauth-broker = {
 
 ## Documentation
 
-- [Architecture & 3-Tier Security Model](docs/architecture.md) — 4 core definitions, 2-crate firewall, Tier 1 compile-time proofs, Tier 2 bisimilar BFS model checker & runtime invariants, and Tier 3 external axioms.
+- [Architecture & 3-Tier Security Model](docs/architecture.md) — 4 core definitions, 2-crate firewall, Tier 1 compile-time proofs, Tier 2 bounded exhaustive BFS state-space exploration & runtime invariants, and Tier 3 external axioms.
 - [Configuration, Endpoints & NixOS Module](docs/configuration.md) — CLI reference, full `config.toml` schema, HTTP endpoints (`/api/status`, UI, proxy), and NixOS RFC 42 module options.
 - [Multi-provider NixOS gateway example](examples/homelab-mcp-gateway.nix) — example deployment brokering Google Workspace, Slack, and Notion MCP servers inside an Incus LXC container over a Tailnet.
 

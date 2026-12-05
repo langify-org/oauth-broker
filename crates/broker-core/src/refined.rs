@@ -236,13 +236,19 @@ impl PublicBaseUrl {
     }
 }
 
-/// Free monoid of validated URL path segments (`Seg*`).
+/// Validated URL path preserving trailing slashes while rejecting traversal, `//`, and `..;`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CleanPath(Vec<String>);
+pub struct CleanPath {
+    segs: Vec<String>,
+    trailing_slash: bool,
+}
 
 impl CleanPath {
     pub fn root() -> Self {
-        Self(Vec::new())
+        Self {
+            segs: Vec::new(),
+            trailing_slash: false,
+        }
     }
     pub fn parse(raw: &str) -> Result<Self, PathError> {
         if !raw.starts_with('/') {
@@ -254,41 +260,81 @@ impl CleanPath {
         {
             return Err(PathError::InvalidSyntax);
         }
+        if raw == "/" {
+            return Ok(Self::root());
+        }
+        let trailing_slash = raw.ends_with('/');
+        let body = if trailing_slash {
+            &raw[1..raw.len() - 1]
+        } else {
+            &raw[1..]
+        };
+        if body.is_empty() {
+            return Err(PathError::TraversalOrSeparator);
+        }
         let mut segs = Vec::new();
-        for seg in raw[1..].split('/').filter(|s| !s.is_empty()) {
+        for seg in body.split('/') {
+            if seg.is_empty() {
+                return Err(PathError::TraversalOrSeparator);
+            }
             let dec = percent_encoding::percent_decode_str(seg)
                 .decode_utf8()
                 .map_err(|_| PathError::InvalidUtf8)?;
-            if matches!(&*dec, "." | "..") || dec.bytes().any(|b| matches!(b, b'/' | b'\\' | 0)) {
+            let base = dec.split(';').next().unwrap_or(&dec);
+            if matches!(&*dec, "." | "..")
+                || matches!(base, "." | "..")
+                || dec.bytes().any(|b| matches!(b, b'/' | b'\\' | 0))
+            {
                 return Err(PathError::TraversalOrSeparator);
             }
             segs.push(seg.to_owned());
         }
-        Ok(Self(segs))
+        Ok(Self {
+            segs,
+            trailing_slash,
+        })
     }
     pub fn strip_prefix(&self, prefix: &CleanPath) -> Option<CleanPath> {
-        self.0
-            .strip_prefix(prefix.0.as_slice())
-            .map(|r| Self(r.to_vec()))
+        let rem = self.segs.strip_prefix(prefix.segs.as_slice())?;
+        if prefix.trailing_slash && rem.is_empty() && !self.trailing_slash {
+            return None;
+        }
+        Some(Self {
+            segs: rem.to_vec(),
+            trailing_slash: self.trailing_slash,
+        })
     }
     pub fn join(&self, rem: &CleanPath) -> CleanPath {
-        Self([self.0.as_slice(), rem.0.as_slice()].concat())
-    }
-    pub fn to_url_path(&self) -> String {
-        if self.0.is_empty() {
-            "/".to_owned()
+        let trailing_slash = if !rem.segs.is_empty() || rem.trailing_slash {
+            rem.trailing_slash
         } else {
-            format!("/{}", self.0.join("/"))
+            self.trailing_slash
+        };
+        Self {
+            segs: [self.segs.as_slice(), rem.segs.as_slice()].concat(),
+            trailing_slash,
         }
     }
+    pub fn to_url_path(&self) -> String {
+        if self.segs.is_empty() {
+            "/".to_owned()
+        } else if self.trailing_slash {
+            format!("/{}/", self.segs.join("/"))
+        } else {
+            format!("/{}", self.segs.join("/"))
+        }
+    }
+    pub fn has_trailing_slash(&self) -> bool {
+        self.trailing_slash
+    }
     pub fn segments(&self) -> &[String] {
-        &self.0
+        &self.segs
     }
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.segs.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.segs.is_empty()
     }
 }
 impl FromStr for CleanPath {
@@ -305,6 +351,9 @@ impl fmt::Display for CleanPath {
 
 impl Predicate<CleanPath> for RoutePrefixPred {
     fn validate(v: CleanPath) -> Result<CleanPath, RefinedError> {
+        if v.has_trailing_slash() {
+            return Err(RefinedError::InvalidRoutePrefix("trailing slash forbidden"));
+        }
         if v.segments().first().is_some_and(|s| s == "healthz") {
             return Err(RefinedError::InvalidRoutePrefix("/healthz is reserved"));
         }
@@ -340,27 +389,12 @@ impl RoutePrefix {
     }
 }
 
-#[allow(dead_code)] // Consumed by Stage 2 OAuth/chain modules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct BoundedExpiry(u64);
-
-#[allow(dead_code)]
-impl BoundedExpiry {
-    pub(crate) fn new(raw_secs: u64) -> Self {
-        Self(clamp_expiry_secs(raw_secs))
-    }
-    pub(crate) fn as_secs(self) -> u64 {
-        self.0
-    }
-    pub(crate) fn deadline_from(self, base: Instant) -> Instant {
-        safe_mono_add(base, self.0)
-    }
-}
-#[allow(dead_code)]
 pub(crate) fn clamp_expiry_secs(raw: u64) -> u64 {
     raw.min(MAX_EXPIRY_SECS)
 }
-#[allow(dead_code)]
+pub(crate) fn clamp_token_lifetime_secs(raw: u64) -> u64 {
+    raw.clamp(1, MAX_EXPIRY_SECS)
+}
 pub(crate) fn safe_mono_add(base: Instant, secs: u64) -> Instant {
     base.checked_add(Duration::from_secs(clamp_expiry_secs(secs)))
         .unwrap_or(base)
@@ -686,6 +720,15 @@ mod tests {
             "/%c0%af/overlong",
             "/a?query=1",
             "/a#frag",
+            "//",
+            "///",
+            "/svc//foo",
+            "/a//",
+            "//a",
+            "/svc/..;/secret",
+            "/svc/.;/secret",
+            "/svc/%2e%2e%3b/secret",
+            "/svc/%2e%2e;x=1/secret",
         ] {
             assert!(CleanPath::parse(bad).is_err(), "should reject {bad:?}");
         }
@@ -695,16 +738,23 @@ mod tests {
                 .to_url_path(),
             "/files/my%20doc%2B1"
         );
+        // Legitimate matrix parameter on a non-dot segment is allowed.
+        assert_eq!(
+            CleanPath::parse("/svc/items;v=1/").unwrap().to_url_path(),
+            "/svc/items;v=1/"
+        );
     }
 
     #[test]
-    fn clean_path_satisfies_free_monoid_laws() {
+    fn clean_path_satisfies_monoid_laws_and_preserves_trailing_slashes() {
         let root = CleanPath::root();
         let a = CleanPath::parse("/api/v1").unwrap();
         let b = CleanPath::parse("/items/42").unwrap();
-        let c = CleanPath::parse("/meta").unwrap();
+        let c = CleanPath::parse("/meta/").unwrap();
         assert_eq!(root.join(&a), a);
         assert_eq!(a.join(&root), a);
+        assert_eq!(root.join(&c), c);
+        assert_eq!(c.join(&root), c);
         assert_eq!(root.to_url_path(), "/");
         assert_eq!(a.join(&b).join(&c), a.join(&b.join(&c)));
 
@@ -719,6 +769,34 @@ mod tests {
                 .strip_prefix(&CleanPath::parse("/api").unwrap()),
             None
         );
+
+        // Trailing-slash preservation across strip_prefix + join:
+        let svc = CleanPath::parse("/svc").unwrap();
+        let base = CleanPath::parse("/base").unwrap();
+        let rem_users = CleanPath::parse("/svc/users/")
+            .unwrap()
+            .strip_prefix(&svc)
+            .unwrap();
+        assert_eq!(base.join(&rem_users).to_url_path(), "/base/users/");
+
+        let rem_root_slash = CleanPath::parse("/svc/")
+            .unwrap()
+            .strip_prefix(&svc)
+            .unwrap();
+        assert_eq!(base.join(&rem_root_slash).to_url_path(), "/base/");
+        assert_eq!(root.join(&rem_root_slash).to_url_path(), "/");
+
+        let base_slash = CleanPath::parse("/base/").unwrap();
+        let rem_exact = CleanPath::parse("/svc")
+            .unwrap()
+            .strip_prefix(&svc)
+            .unwrap();
+        assert_eq!(base_slash.join(&rem_exact).to_url_path(), "/base/");
+        let rem_no_slash = CleanPath::parse("/svc/users")
+            .unwrap()
+            .strip_prefix(&svc)
+            .unwrap();
+        assert_eq!(base_slash.join(&rem_no_slash).to_url_path(), "/base/users");
     }
 
     #[test]
@@ -739,15 +817,15 @@ mod tests {
     }
 
     #[test]
-    fn bounded_expiry_never_panics_on_u64_max() {
+    fn expiry_clamping_never_panics_and_floors_token_lifetime() {
         let now = Instant::now();
+        assert_eq!(clamp_expiry_secs(0), 0);
         assert_eq!(clamp_expiry_secs(u64::MAX), MAX_EXPIRY_SECS);
         assert_eq!(clamp_expiry_secs(3600), 3600);
+        assert_eq!(clamp_token_lifetime_secs(0), 1);
+        assert_eq!(clamp_token_lifetime_secs(u64::MAX), MAX_EXPIRY_SECS);
         let deadline = safe_mono_add(now, u64::MAX);
         assert_eq!(deadline.duration_since(now).as_secs(), MAX_EXPIRY_SECS);
-        let bounded = BoundedExpiry::new(u64::MAX);
-        assert_eq!(bounded.as_secs(), MAX_EXPIRY_SECS);
-        assert_eq!(bounded.deadline_from(now), deadline);
     }
 
     #[test]

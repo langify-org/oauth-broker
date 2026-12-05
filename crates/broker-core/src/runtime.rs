@@ -248,11 +248,27 @@ struct RefreshTracker {
     in_flight: AtomicUsize,
     drained: Notify,
 }
+impl RefreshTracker {
+    fn track(self: &Arc<Self>) -> InFlightGuard {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        InFlightGuard(Arc::clone(self))
+    }
+}
 
-/// Unified RAII guard: tracks active refresh count AND fires `Event::Watchdog` on panic/abort (M1).
+/// Pre-spawn RAII guard keeping `ShutdownHandle::drain` blocked until detached work exits (N-L3).
+struct InFlightGuard(Arc<RefreshTracker>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.0.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.drained.notify_waiters();
+        }
+    }
+}
+
+/// Unified RAII guard: fires `Event::Watchdog` on panic/abort (M1), then releases `InFlightGuard`.
 struct RefreshGuard {
     slot: Arc<SlotHandle>,
-    tracker: Arc<RefreshTracker>,
+    _in_flight: InFlightGuard,
     epoch: u64,
     disarmed: bool,
 }
@@ -265,9 +281,6 @@ impl Drop for RefreshGuard {
                 }
             }
         }
-        if self.tracker.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.tracker.drained.notify_waiters();
-        }
     }
 }
 
@@ -278,16 +291,12 @@ struct RefreshSink {
 }
 impl RefreshSink {
     fn spawn(&self, slot: Arc<SlotHandle>, job: RefreshJob) {
-        let (vault, out, tracker) = (
-            self.vault.clone(),
-            self.outbound.clone(),
-            Arc::clone(&self.tracker),
-        );
+        let (vault, out) = (self.vault.clone(), self.outbound.clone());
+        let in_flight = self.tracker.track();
         tokio::spawn(async move {
-            tracker.in_flight.fetch_add(1, Ordering::AcqRel);
             let mut guard = RefreshGuard {
                 slot: Arc::clone(&slot),
-                tracker,
+                _in_flight: in_flight,
                 epoch: job.flight_epoch,
                 disarmed: false,
             };
@@ -333,15 +342,15 @@ async fn interpret_effects(
         (Displaced::default(), Vec::new(), None, None);
     for eff in effects {
         match eff {
-            Effect::Persist(txn, rec) => persists.push((txn, *rec)),
+            Effect::Persist { epoch, txn, record } => persists.push((epoch, txn, *record)),
             Effect::RevokeRemote(d) => revokes.0.extend(d.0),
             Effect::HandshakeReply(_, r) => hs = Some(r),
             Effect::WakeWaiters => slot.notify(),
             _ => {}
         }
     }
-    for (txn, rec) in persists {
-        let res = vault.save_record(slot.id.clone(), txn, rec).await;
+    for (epoch, txn, rec) in persists {
+        let res = vault.save_record(slot.id.clone(), epoch, txn, rec).await;
         if let Err(ref e) = res {
             verr = Some(e.to_string());
         }
@@ -401,8 +410,9 @@ struct DataplaneInner {
 }
 
 impl Dataplane {
+    #[doc(hidden)]
     pub fn set_refresh_timeout(&self, timeout: Duration) {
-        let d = timeout.max(Duration::from_millis(50));
+        let d = timeout.clamp(Duration::from_secs(1), Duration::from_secs(300));
         for s in self.0.slots.values() {
             s.lock().set_watchdog_timeout(d);
         }
@@ -579,7 +589,7 @@ impl Dataplane {
     }
 }
 
-/// Contravariant control-plane handle (ZERO secret/header returns, ZERO dataplane verifier).
+/// Control-plane handle (ZERO secret/header returns, ZERO dataplane verifier).
 #[derive(Clone)]
 pub struct Operator(Arc<OperatorInner>);
 
@@ -592,6 +602,7 @@ struct OperatorInner {
     slots: BTreeMap<CredentialId, Arc<SlotHandle>>,
     vault: VaultStore,
     outbound: OutboundClient,
+    tracker: Arc<RefreshTracker>,
     margin: u64,
     pending_ttl: u64,
 }
@@ -631,13 +642,36 @@ impl Operator {
     pub fn parse_flow_cookie(&self, raw: &str) -> FlowBinding {
         FlowBinding(hmac_sha256(&*self.0.flow_key, raw.as_bytes()))
     }
+    async fn run_effects(
+        &self,
+        slot: &Arc<SlotHandle>,
+        effects: Vec<Effect>,
+        feed_persisted: bool,
+    ) -> Result<(Option<HandshakeResult>, Option<String>), OperatorError> {
+        let in_flight = self.0.tracker.track();
+        let (slot, vault, out) = (
+            Arc::clone(slot),
+            self.0.vault.clone(),
+            self.0.outbound.clone(),
+        );
+        tokio::spawn(async move {
+            let _guard = in_flight;
+            interpret_effects(&slot, &vault, &out, effects, feed_persisted).await
+        })
+        .await
+        .map_err(|e| OperatorError::Vault(format!("effect task join failed: {e}")))
+    }
     pub async fn logout(&self, _: &SessionProof) -> Result<(), OperatorError> {
         let ep = self.0.auth_gate.bump_session_epoch();
-        self.0
-            .vault
-            .save_session_epoch(ep)
-            .await
-            .map_err(|e| OperatorError::Vault(e.to_string()))
+        let in_flight = self.0.tracker.track();
+        let vault = self.0.vault.clone();
+        tokio::spawn(async move {
+            let _guard = in_flight;
+            vault.save_session_epoch(ep).await
+        })
+        .await
+        .map_err(|e| OperatorError::Vault(format!("logout task join failed: {e}")))?
+        .map_err(|e| OperatorError::Vault(e.to_string()))
     }
     pub fn status(&self, _: &SessionProof) -> StatusReport {
         let now = Instant::now();
@@ -755,9 +789,7 @@ impl Operator {
         // Persist initial Stage 1/2 ONLY when no live grant exists (Chain refuses Granted — H3).
         if !has_grant {
             let effs = slot.step(Event::InstallInitialStage12(Arc::clone(&issuer)));
-            if let (_, Some(e)) =
-                interpret_effects(&slot, &self.0.vault, &self.0.outbound, effs, false).await
-            {
+            if let (_, Some(e)) = self.run_effects(&slot, effs, false).await? {
                 return Err(OperatorError::Vault(e));
             }
         }
@@ -843,9 +875,10 @@ impl Operator {
             issuer: entry.issuer,
             tokens,
         };
-        match interpret_effects(&slot, &self.0.vault, &self.0.outbound, slot.step(ev), true).await {
+        let effs = slot.step(ev);
+        match self.run_effects(&slot, effs, true).await? {
             (Some(HandshakeResult::Committed), _) => Ok(()),
-            (Some(HandshakeResult::StaleFlow), _) => Err(OperatorError::StaleFlow),
+            (Some(HandshakeResult::StaleFlow), _) | (None, None) => Err(OperatorError::StaleFlow),
             (_, Some(e)) => Err(OperatorError::Vault(e)),
             _ => Err(OperatorError::Vault("vault commit failed".into())),
         }
@@ -864,7 +897,7 @@ impl Operator {
     pub async fn revoke(&self, _: &SessionProof, id: &CredentialId) -> Result<(), OperatorError> {
         let slot = Arc::clone(self.oauth_slot(id)?);
         let effs = slot.step(Event::Revoke);
-        match interpret_effects(&slot, &self.0.vault, &self.0.outbound, effs, false).await {
+        match self.run_effects(&slot, effs, false).await? {
             (_, Some(e)) => Err(OperatorError::Vault(e)),
             _ => Ok(()),
         }
@@ -1059,6 +1092,7 @@ pub fn open(
         slots,
         vault,
         outbound,
+        tracker: Arc::clone(&tracker),
         margin: loaded.server.refresh_margin_secs,
         pending_ttl: loaded.server.pending_auth_ttl_secs,
     }));

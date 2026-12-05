@@ -90,6 +90,16 @@ pub(crate) struct Issuer {
     pub(crate) registration: Option<RegisteredClient>,
 }
 
+impl Issuer {
+    /// True when two issuers share the same token endpoint and client registration,
+    /// where RFC 7009 §2.1 revocation of an older token may revoke the entire grant (e.g. Google).
+    pub(crate) fn same_grant_scope(&self, other: &Issuer) -> bool {
+        self.endpoints.token_endpoint == other.endpoints.token_endpoint
+            && self.registration.as_ref().map(|r| &r.client_id)
+                == other.registration.as_ref().map(|r| &r.client_id)
+    }
+}
+
 /// Active OAuth grant (`!Clone` because `Secret<Refresh>` is linear).
 #[derive(Debug)]
 pub(crate) struct Grant {
@@ -188,10 +198,14 @@ impl Chain {
             other => (other, Displaced::default()),
         }
     }
-    /// Atomically installs `(iss, g)` and returns any superseded grant in `Displaced`.
+    /// Atomically installs `(iss, g)`.
+    ///
+    /// Same-grant-scope re-login drops any superseded grant silently without RFC 7009
+    /// revocation (RFC 7009 §2.1 allows grant-scoped revocation, e.g. Google, which would
+    /// invalidate the newly minted grant). Cross-issuer switches return it in `Displaced`.
     pub(crate) fn rebase_grant(self, iss: Arc<Issuer>, g: Grant) -> (Self, Displaced) {
         let d = match self {
-            Self::Granted(oi, og) => Displaced::from_grant(oi, og),
+            Self::Granted(oi, og) if !oi.same_grant_scope(&iss) => Displaced::from_grant(oi, og),
             _ => Displaced::default(),
         };
         (Self::Granted(iss, g), d)
@@ -346,7 +360,7 @@ pub(crate) enum VaultOpenError {
 struct VaultInner {
     file: SealedFile<VaultSnapshot>,
     snap: VaultSnapshot,
-    last_txn: BTreeMap<CredentialId, u64>,
+    last_written: BTreeMap<CredentialId, (u64, u64)>,
 }
 
 /// `spawn_blocking`-backed wrapper over `SealedFile<VaultSnapshot>` preserving unknown records.
@@ -401,52 +415,75 @@ impl VaultStore {
         let inner = VaultInner {
             file,
             snap,
-            last_txn: BTreeMap::new(),
+            last_written: BTreeMap::new(),
         };
         Ok((Self(Arc::new(Mutex::new(inner))), skey, sepoch, chains))
-    }
-    async fn mutate(
-        &self,
-        f: impl FnOnce(&mut VaultInner) -> bool + Send + 'static,
-    ) -> Result<bool, SealedError> {
-        let inner = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || {
-            let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !f(&mut g) {
-                return Ok(false);
-            }
-            let VaultInner { file, snap, .. } = &mut *g;
-            file.save(snap).map(|()| true)
-        })
-        .await
-        .map_err(|e| SealedError::Join(e.to_string()))?
     }
     pub(crate) async fn save_record(
         &self,
         id: CredentialId,
+        epoch: u64,
         txn: u64,
         rec: StoredRecord,
     ) -> Result<bool, SealedError> {
-        self.mutate(move |g| {
-            if g.last_txn.get(&id).is_some_and(|&prev| txn < prev) {
-                return false;
+        let inner = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let fence = (epoch, txn);
+            if g.last_written.get(&id).is_some_and(|&prev| fence <= prev) {
+                return Ok(false);
             }
-            g.last_txn.insert(id.clone(), txn);
-            g.snap.records.insert(id, rec);
-            true
+            let prev_fence = g.last_written.insert(id.clone(), fence);
+            let prev_rec = g.snap.records.insert(id.clone(), rec);
+            let res = {
+                let VaultInner { file, snap, .. } = &mut *g;
+                file.save(snap)
+            };
+            if let Err(err) = res {
+                match prev_fence {
+                    Some(pf) => {
+                        g.last_written.insert(id.clone(), pf);
+                    }
+                    None => {
+                        g.last_written.remove(&id);
+                    }
+                }
+                match prev_rec {
+                    Some(pr) => {
+                        g.snap.records.insert(id, pr);
+                    }
+                    None => {
+                        g.snap.records.remove(&id);
+                    }
+                }
+                return Err(err);
+            }
+            Ok(true)
         })
         .await
+        .map_err(|e| SealedError::Join(e.to_string()))?
     }
     pub(crate) async fn save_session_epoch(&self, epoch: u64) -> Result<(), SealedError> {
-        self.mutate(move |g| {
+        let inner = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
             if epoch <= g.snap.session_epoch {
-                return false;
+                return Ok(());
             }
+            let prev_epoch = g.snap.session_epoch;
             g.snap.session_epoch = epoch;
-            true
+            let res = {
+                let VaultInner { file, snap, .. } = &mut *g;
+                file.save(snap)
+            };
+            if let Err(err) = res {
+                g.snap.session_epoch = prev_epoch;
+                return Err(err);
+            }
+            Ok(())
         })
         .await
-        .map(|_| ())
+        .map_err(|e| SealedError::Join(e.to_string()))?
     }
 }
 
@@ -504,8 +541,12 @@ mod tests {
             .unwrap();
         let (c, d0) = c.rebase_grant(Arc::clone(&i1), grant("a1", Some("r1")));
         assert!(d0.0.is_empty());
+        // Same-grant-scope re-login drops superseded grant silently (RFC 7009 §2.1 protection).
+        let (c, d_same) = c.rebase_grant(Arc::clone(&i1), grant("a1b", Some("r1b")));
+        assert!(d_same.0.is_empty());
         let c = c.install_initial_stage12(Arc::clone(&i2)).unwrap_err();
         assert_eq!(c.endpoints().unwrap(), &i1.endpoints);
+        // Cross-issuer switch returns superseded grant in Displaced for RFC 7009 revocation.
         let (c, d1) = c.rebase_grant(Arc::clone(&i2), grant("a2", Some("r2")));
         assert_eq!(d1.0.len(), 2);
         let (c, d2) = c.clear_grant();
@@ -527,26 +568,29 @@ mod tests {
             endpoints: ep("1"),
             registration: None,
         });
-        store
+        assert!(store
             .save_record(
                 other.clone(),
+                1,
                 1,
                 Chain::Granted(iss, grant("t", Some("r"))).to_stored([2u8; 32]),
             )
             .await
-            .unwrap();
+            .unwrap());
         drop(store);
 
         let only = BTreeMap::from([(kept.clone(), [1u8; 32])]);
         let (s2, _, _, _) =
             VaultStore::open(dir1.clone(), &key, &only, Instant::now(), 100).unwrap();
-        s2.save_record(
-            kept.clone(),
-            1,
-            Chain::Pinned(Box::new(ep("2"))).to_stored([1u8; 32]),
-        )
-        .await
-        .unwrap();
+        assert!(s2
+            .save_record(
+                kept.clone(),
+                1,
+                1,
+                Chain::Pinned(Box::new(ep("2"))).to_stored([1u8; 32]),
+            )
+            .await
+            .unwrap());
         drop(s2);
 
         let (_, _, _, chains) = VaultStore::open(dir1, &key, &both, Instant::now(), 100).unwrap();
@@ -569,6 +613,121 @@ mod tests {
                 expected: VAULT_VERSION
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn vault_epoch_fences_older_writes_and_rolls_back_on_save_error() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let key = parse_vault_key(&[0x88u8; 32]).unwrap();
+        let a = CredentialId::from_str("cred_a").unwrap();
+        let b = CredentialId::from_str("cred_b").unwrap();
+        let dir = tmp.path().join("vault");
+        let bindings = BTreeMap::from([(a.clone(), [1u8; 32]), (b.clone(), [2u8; 32])]);
+        let (store, _, _, _) =
+            VaultStore::open(dir.clone(), &key, &bindings, Instant::now(), 100).unwrap();
+        let iss1 = Arc::new(Issuer {
+            endpoints: ep("1"),
+            registration: None,
+        });
+
+        // Epoch fence: (epoch=1, txn=1) beats a later-arriving older-epoch write (epoch=0, txn=2).
+        assert!(store
+            .save_record(
+                b.clone(),
+                1,
+                1,
+                Chain::Granted(Arc::clone(&iss1), grant("b-live", Some("r-live")))
+                    .to_stored([2u8; 32]),
+            )
+            .await
+            .unwrap());
+        assert!(!store
+            .save_record(
+                b.clone(),
+                0,
+                2,
+                Chain::Granted(Arc::clone(&iss1), grant("b-stale", Some("r-stale")))
+                    .to_stored([2u8; 32]),
+            )
+            .await
+            .unwrap());
+        assert!(!store
+            .save_record(
+                b.clone(),
+                1,
+                1,
+                Chain::Granted(Arc::clone(&iss1), grant("b-dup", None)).to_stored([2u8; 32]),
+            )
+            .await
+            .unwrap());
+
+        // Force save failure via symlinked tmp file -> save_record & save_session_epoch MUST rollback!
+        let decoy = tmp.path().join("decoy");
+        fs::write(&decoy, b"x").unwrap();
+        let tmp_file = dir.join("state.sealed.tmp");
+        symlink(&decoy, &tmp_file).unwrap();
+
+        assert!(store
+            .save_record(
+                a.clone(),
+                1,
+                1,
+                Chain::Granted(Arc::clone(&iss1), grant("a-rejected", Some("r-rej")))
+                    .to_stored([1u8; 32]),
+            )
+            .await
+            .is_err());
+        assert!(store.save_session_epoch(2).await.is_err());
+        {
+            let g = store.0.lock().unwrap();
+            assert!(!g.last_written.contains_key(&a));
+            assert!(!g.snap.records.contains_key(&a));
+            assert_eq!(g.snap.session_epoch, 1);
+        }
+
+        // Clear fault and save a DIFFERENT credential (`b`): rejected `a` MUST NOT leak to disk!
+        fs::remove_file(&tmp_file).unwrap();
+        assert!(store
+            .save_record(
+                b.clone(),
+                1,
+                2,
+                Chain::Granted(Arc::clone(&iss1), grant("b-v2", Some("r-v2"))).to_stored([2u8; 32]),
+            )
+            .await
+            .unwrap());
+        drop(store);
+
+        let (store2, _, sepoch, chains) =
+            VaultStore::open(dir, &key, &bindings, Instant::now(), 100).unwrap();
+        assert_eq!(sepoch, 1, "failed save_session_epoch must roll back");
+        assert!(
+            chains.get(&a).unwrap().grant().is_none(),
+            "failed save_record must not leak into subsequent saves"
+        );
+        assert_eq!(
+            chains
+                .get(&b)
+                .unwrap()
+                .grant()
+                .unwrap()
+                .access
+                .expose(ExposeWitness::for_wire()),
+            "b-v2"
+        );
+        // Also verify rolled-back fence permits retrying (1, 1) after reopen/rollback:
+        assert!(store2
+            .save_record(
+                a.clone(),
+                1,
+                1,
+                Chain::Granted(iss1, grant("a-ok", None)).to_stored([1u8; 32]),
+            )
+            .await
+            .unwrap());
     }
 
     #[test]

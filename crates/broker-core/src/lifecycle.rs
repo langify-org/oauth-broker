@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::chain::{Chain, Displaced, Grant, Issuer, StoredRecord};
 use crate::pipeline::Post;
-use crate::refined::{clamp_expiry_secs, safe_mono_add};
+use crate::refined::{clamp_token_lifetime_secs, safe_mono_add};
 use crate::secret::{ct_eq_bytes, Access, Pkce, Refresh, Secret};
 
 pub(crate) const FORCED_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
@@ -217,7 +217,11 @@ pub(crate) enum Effect {
     LeaseReply(LeaseEffect),
     ReplayReply(ReplayEffect),
     SpawnRefresh(RefreshJob),
-    Persist(u64, Box<StoredRecord>),
+    Persist {
+        epoch: u64,
+        txn: u64,
+        record: Box<StoredRecord>,
+    },
     RevokeRemote(Displaced),
     HandshakeReply(Option<u64>, HandshakeResult),
     WakeWaiters,
@@ -279,7 +283,7 @@ impl Slot {
         }
     }
     pub(crate) fn set_watchdog_timeout(&mut self, d: Duration) {
-        self.watchdog_timeout = d;
+        self.watchdog_timeout = d.clamp(Duration::from_secs(1), Duration::from_secs(300));
     }
     pub(crate) fn chain(&self) -> &Chain {
         &self.chain
@@ -359,7 +363,7 @@ impl Slot {
             return None;
         };
         let refresh = g.refresh.take()?;
-        let deadline = now + self.watchdog_timeout;
+        let deadline = safe_mono_add(now, self.watchdog_timeout.as_secs().clamp(1, 300));
         self.flight = Some(ActiveFlight {
             epoch: self.epoch,
             deadline,
@@ -402,7 +406,7 @@ impl Slot {
     ) -> Effect {
         let gen = self.next_gen;
         self.next_gen += 1;
-        let life = t.expires_in.map(clamp_expiry_secs);
+        let life = t.expires_in.map(clamp_token_lifetime_secs);
         let grant = Grant {
             access: Arc::new(t.access),
             expires_at: life.map(|s| now_u.saturating_add(s)),
@@ -413,6 +417,7 @@ impl Slot {
         };
         let rec = StoredRecord::from_grant(self.binding, &issuer, &grant);
         let txn = self.alloc_txn();
+        let persist_epoch = if is_hs { self.epoch + 1 } else { self.epoch };
         self.pending_commits.push(PendingCommit {
             txn,
             epoch: self.epoch,
@@ -420,7 +425,11 @@ impl Slot {
             grant,
             is_handshake: is_hs,
         });
-        Effect::Persist(txn, Box::new(rec))
+        Effect::Persist {
+            epoch: persist_epoch,
+            txn,
+            record: Box::new(rec),
+        }
     }
     /// Shared Stage-3 wipe preserving Stage 1 & 2 identically for `Revoke` and `InvalidGrant`.
     fn clear_and_persist(
@@ -441,10 +450,11 @@ impl Slot {
         }
         self.drain_stale_commits(&mut d, eff);
         let txn = self.alloc_txn();
-        eff.push(Effect::Persist(
+        eff.push(Effect::Persist {
+            epoch: self.epoch,
             txn,
-            Box::new(self.chain.to_stored(self.binding)),
-        ));
+            record: Box::new(self.chain.to_stored(self.binding)),
+        });
         push_revoke(eff, d);
         eff.push(Effect::WakeWaiters);
     }
@@ -534,8 +544,14 @@ impl Slot {
                     .flight
                     .as_ref()
                     .is_some_and(|f| f.epoch == flight_epoch && self.epoch == flight_epoch);
+                let late_same_epoch = !matched
+                    && self.flight.is_none()
+                    && self.epoch == flight_epoch
+                    && !self.pending_commits.iter().any(|c| !c.is_handshake)
+                    && self.chain.grant().is_some_and(|g| g.refresh.is_none());
+                let accepted = matched || late_same_epoch;
                 match outcome {
-                    RefreshHttpOutcome::Ok(t) if !matched => {
+                    RefreshHttpOutcome::Ok(t) if !accepted => {
                         push_revoke(
                             &mut eff,
                             Displaced::from_parts(issuer, Some(Arc::new(t.access)), t.refresh),
@@ -546,29 +562,29 @@ impl Slot {
                         let p = self.stage_commit(issuer, t, false, now_m, now_u);
                         eff.push(p);
                     }
-                    RefreshHttpOutcome::InvalidGrant(_, r) if !matched => {
+                    RefreshHttpOutcome::InvalidGrant(_, r) if !accepted => {
                         push_revoke(&mut eff, Displaced::from_parts(issuer, None, Some(r)));
                     }
                     RefreshHttpOutcome::InvalidGrant(msg, r) => {
                         self.clear_and_persist(Some(msg), Some((issuer, r)), &mut eff);
                     }
-                    RefreshHttpOutcome::Transient(_, r) if self.epoch != flight_epoch => {
+                    RefreshHttpOutcome::Transient(_, r) if !accepted => {
                         push_revoke(&mut eff, Displaced::from_parts(issuer, None, Some(r)));
                     }
                     RefreshHttpOutcome::Transient(msg, r) => {
                         if matched {
                             self.flight = None;
+                            self.record_backoff(now_m, msg);
                         }
-                        let ok = !self.pending_commits.iter().any(|c| !c.is_handshake)
-                            && self.chain.grant().is_some_and(|g| g.refresh.is_none());
-                        if ok {
-                            if let Some(g) = self.chain.grant_mut() {
+                        if let Some(g) = self.chain.grant_mut() {
+                            if g.refresh.is_none() {
                                 g.refresh = Some(r);
+                            } else {
+                                push_revoke(&mut eff, Displaced::from_parts(issuer, None, Some(r)));
                             }
                         } else {
                             push_revoke(&mut eff, Displaced::from_parts(issuer, None, Some(r)));
                         }
-                        self.record_backoff(now_m, msg);
                         eff.push(Effect::WakeWaiters);
                     }
                 }
@@ -578,7 +594,8 @@ impl Slot {
                 issuer,
                 tokens,
             } => {
-                if start_epoch != self.epoch {
+                if start_epoch != self.epoch || self.pending_commits.iter().any(|c| c.is_handshake)
+                {
                     push_revoke(
                         &mut eff,
                         Displaced::from_parts(
@@ -599,10 +616,11 @@ impl Slot {
                         Ok(next) => {
                             self.chain = next;
                             let txn = self.alloc_txn();
-                            eff.push(Effect::Persist(
+                            eff.push(Effect::Persist {
+                                epoch: self.epoch,
                                 txn,
-                                Box::new(self.chain.to_stored(self.binding)),
-                            ));
+                                record: Box::new(self.chain.to_stored(self.binding)),
+                            });
                         }
                         Err(kept) => self.chain = kept,
                     }
@@ -638,7 +656,15 @@ impl Slot {
                     }
                     eff.push(Effect::WakeWaiters);
                 } else if !ok {
-                    push_revoke(&mut eff, Displaced::from_grant(c.issuer, c.grant));
+                    // On same-grant-scope re-login persist failure, do NOT RFC 7009 revoke the
+                    // failed handshake tokens (would revoke the existing live grant on Google).
+                    let same_live = matches!(
+                        &self.chain,
+                        Chain::Granted(cur_iss, _) if cur_iss.same_grant_scope(&c.issuer)
+                    );
+                    if !same_live {
+                        push_revoke(&mut eff, Displaced::from_grant(c.issuer, c.grant));
+                    }
                     eff.push(Effect::HandshakeReply(
                         Some(txn),
                         HandshakeResult::PersistFailed,
@@ -816,19 +842,25 @@ mod tests {
         Live,
         Revoked,
         Invalidated,
+        SupersededSameIssuer,
     }
 
     #[derive(Clone, Debug)]
     struct GhostDisk {
+        last_epoch: u64,
         last_txn: u64,
         has_grant: bool,
+        has_refresh: bool,
+        access_id: Option<String>,
         has_endpoints: bool,
         issuer_id: Option<u8>,
     }
     #[derive(Clone, Debug)]
     struct GhostPersistJob {
+        epoch: u64,
         txn: u64,
         has_grant: bool,
+        has_refresh: bool,
         grant_access: Option<String>,
         has_endpoints: bool,
         issuer_id: Option<u8>,
@@ -852,6 +884,7 @@ mod tests {
         now_unix: u64,
         next_tok_id: u64,
         disk: Option<GhostDisk>,
+        committed_disk_epoch: u64,
         pending_persists: Vec<GhostPersistJob>,
         http_flights: Vec<GhostRefreshFlight>,
         handshakes: Vec<GhostHandshake>,
@@ -867,6 +900,7 @@ mod tests {
                 now_unix: 1_750_000_000,
                 next_tok_id: 1,
                 disk: None,
+                committed_disk_epoch: 0,
                 pending_persists: Vec::new(),
                 http_flights: Vec::new(),
                 handshakes: Vec::new(),
@@ -933,6 +967,7 @@ mod tests {
                 now_unix: self.now_unix,
                 next_tok_id: self.next_tok_id,
                 disk: self.disk.clone(),
+                committed_disk_epoch: self.committed_disk_epoch,
                 pending_persists: self.pending_persists.clone(),
                 http_flights: self.http_flights.clone(),
                 handshakes: self.handshakes.clone(),
@@ -950,29 +985,53 @@ mod tests {
                             self.persisted_accesses.contains(tok),
                             "persist-before-publish violated: {tok}"
                         );
+                        if !self.slot.pending_commits.iter().any(|c| !c.is_handshake) {
+                            if let Some(d) = &self.disk {
+                                if d.last_epoch == self.slot.epoch {
+                                    assert_eq!(
+                                        d.access_id.as_deref(),
+                                        Some(tok),
+                                        "disk access diverged from served live grant"
+                                    );
+                                }
+                            }
+                        }
                     }
                     Effect::SpawnRefresh(job) => {
                         let tok = job.refresh.expose(ExposeWitness::for_wire()).to_owned();
-                        assert!(!self.http_flights.iter().any(|f| f.flight_epoch == job.flight_epoch || f.refresh_tok == tok), "singleflight violated");
+                        assert!(
+                            !self
+                                .http_flights
+                                .iter()
+                                .any(|f| f.flight_epoch == job.flight_epoch
+                                    || f.refresh_tok == tok),
+                            "singleflight violated"
+                        );
                         self.http_flights.push(GhostRefreshFlight {
                             flight_epoch: job.flight_epoch,
                             issuer_id: issuer_id(&job.issuer),
                             refresh_tok: tok,
                         });
                     }
-                    Effect::Persist(txn, record) => {
+                    Effect::Persist { epoch, txn, record } => {
                         let grant_access = record
                             .grant
                             .as_ref()
                             .map(|g| g.access_token.as_str().to_owned());
+                        let has_refresh = record
+                            .grant
+                            .as_ref()
+                            .is_some_and(|g| g.refresh_token.is_some());
                         let iss_id = record
                             .registration
                             .as_ref()
                             .and_then(|r| r.client_id.strip_prefix("cid-"))
                             .and_then(|s| s.parse().ok());
                         self.pending_persists.push(GhostPersistJob {
+                            epoch,
                             txn,
                             has_grant: record.grant.is_some(),
+                            has_refresh,
                             grant_access,
                             has_endpoints: record.endpoints.is_some(),
                             issuer_id: iss_id,
@@ -988,6 +1047,11 @@ mod tests {
                                     r.expose(ExposeWitness::for_wire()).to_owned()
                                 }
                             };
+                            assert_ne!(
+                                self.ledger.get(&tok),
+                                Some(&TokenState::SupersededSameIssuer),
+                                "N-H1 violated: same-issuer superseded token {tok} sent to RFC 7009"
+                            );
                             self.ledger.insert(tok, TokenState::Revoked);
                             metrics.orphan_or_displaced_revokes += 1;
                         }
@@ -1026,13 +1090,39 @@ mod tests {
                         unique_live.contains(tok),
                         "TOKEN CONSERVATION VIOLATED: {tok} leaked"
                     ),
-                    TokenState::Revoked | TokenState::Invalidated => {
+                    TokenState::Revoked
+                    | TokenState::Invalidated
+                    | TokenState::SupersededSameIssuer => {
                         assert!(!unique_live.contains(tok), "stale {tok} still live")
                     }
                 }
             }
             if let Some(d) = &self.disk {
                 assert!(!d.has_grant || d.has_endpoints, "disk telescope violated");
+                assert!(
+                    d.last_epoch >= self.committed_disk_epoch,
+                    "N-M1 violated: disk epoch {} regressed below committed {}",
+                    d.last_epoch,
+                    self.committed_disk_epoch
+                );
+                // When disk is at the current slot epoch and no refresh commit is in-flight,
+                // any persisted live grant MUST match disk's current access token & issuer.
+                if d.last_epoch == self.slot.epoch
+                    && !self.slot.pending_commits.iter().any(|c| !c.is_handshake)
+                {
+                    if let Chain::Granted(iss, g) = &self.slot.chain {
+                        let live_acc = g.access.expose(ExposeWitness::for_wire());
+                        if self.persisted_accesses.contains(live_acc) {
+                            assert!(d.has_grant, "disk lost committed grant at current epoch");
+                            assert_eq!(
+                                d.access_id.as_deref(),
+                                Some(live_acc),
+                                "N-M1 violated: stale persist overwrote committed grant on disk"
+                            );
+                            assert_eq!(d.issuer_id, Some(issuer_id(iss)));
+                        }
+                    }
+                }
             }
             let pending_ref = self
                 .slot
@@ -1046,7 +1136,7 @@ mod tests {
             );
         }
         fn canonical_key(&self) -> CanonicalKey {
-            let chain_key = match &self.slot.chain {
+            let (chain_tag, grant_issuer_id, has_refresh, freshness) = match &self.slot.chain {
                 Chain::Unpinned => (0u8, 0u8, false, Freshness::Missing),
                 Chain::Pinned(_) => (1, 0, false, Freshness::Missing),
                 Chain::Registered(i) => (2, issuer_id(i), false, Freshness::Missing),
@@ -1067,9 +1157,33 @@ mod tests {
                 .slot
                 .pending_commits
                 .iter()
-                .map(|c| (c.is_handshake, c.epoch == self.slot.epoch))
+                .map(|c| {
+                    (
+                        c.is_handshake,
+                        c.epoch == self.slot.epoch,
+                        issuer_id(&c.issuer),
+                        c.grant.refresh.is_some(),
+                    )
+                })
                 .collect();
             commits.sort();
+            let mut pending_persists: Vec<_> = self
+                .pending_persists
+                .iter()
+                .map(|p| {
+                    let epoch_ge_disk = self
+                        .disk
+                        .as_ref()
+                        .is_none_or(|d| (p.epoch, p.txn) > (d.last_epoch, d.last_txn));
+                    (
+                        epoch_ge_disk,
+                        p.has_grant,
+                        p.has_refresh,
+                        p.issuer_id.unwrap_or(0),
+                    )
+                })
+                .collect();
+            pending_persists.sort();
             let mut hs: Vec<_> = self
                 .handshakes
                 .iter()
@@ -1077,39 +1191,55 @@ mod tests {
                 .collect();
             hs.sort();
             CanonicalKey {
-                chain_key,
+                chain_tag,
+                grant_issuer_id,
+                has_refresh,
+                freshness,
                 flight_rel: self
                     .slot
                     .flight
                     .as_ref()
-                    .map(|f| f.epoch == self.slot.epoch),
+                    .map(|f| (f.epoch == self.slot.epoch, f.deadline <= self.now_mono)),
                 http_rel,
                 commits,
-                pending_persists: self.pending_persists.len().min(3) as u8,
+                pending_persists,
                 hs,
                 backoff_active: self.slot.backoff_active(self.now_mono),
                 cooldown_active: self.slot.last_forced_refresh.is_some_and(|t| {
                     self.now_mono.saturating_duration_since(t) < FORCED_REFRESH_COOLDOWN
                 }),
-                disk_key: self
-                    .disk
-                    .as_ref()
-                    .map(|d| (d.has_endpoints, d.has_grant, d.issuer_id)),
+                disk_key: self.disk.as_ref().map(|d| {
+                    let ep_cmp = match d.last_epoch.cmp(&self.slot.epoch) {
+                        std::cmp::Ordering::Less => -1i8,
+                        std::cmp::Ordering::Equal => 0,
+                        std::cmp::Ordering::Greater => 1,
+                    };
+                    (
+                        d.has_endpoints,
+                        d.has_grant,
+                        d.has_refresh,
+                        d.issuer_id.unwrap_or(0),
+                        ep_cmp,
+                    )
+                }),
             }
         }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     struct CanonicalKey {
-        chain_key: (u8, u8, bool, Freshness),
-        flight_rel: Option<bool>,
+        chain_tag: u8,
+        grant_issuer_id: u8,
+        has_refresh: bool,
+        freshness: Freshness,
+        flight_rel: Option<(bool, bool)>,
         http_rel: Vec<(bool, u8)>,
-        commits: Vec<(bool, bool)>,
-        pending_persists: u8,
+        commits: Vec<(bool, bool, u8, bool)>,
+        pending_persists: Vec<(bool, bool, bool, u8)>,
         hs: Vec<(bool, u8, bool)>,
         backoff_active: bool,
         cooldown_active: bool,
-        disk_key: Option<(bool, bool, Option<u8>)>,
+        disk_key: Option<(bool, bool, bool, u8, i8)>,
     }
 
     #[derive(Default, Debug)]
@@ -1117,8 +1247,13 @@ mod tests {
         states: usize,
         transitions: usize,
         active_no_refresh: usize,
+        visited_issuer2_granted: usize,
+        visited_refreshless_handshake_committed: usize,
         watchdog_recoveries: usize,
+        post_watchdog_refresh_recoveries: usize,
         persist_failures: usize,
+        stale_persist_fenced: usize,
+        same_issuer_silent_drops: usize,
         orphan_or_displaced_revokes: usize,
         conservation_checks: usize,
     }
@@ -1137,6 +1272,7 @@ mod tests {
         WatchdogPanic(usize),
         PersistDone { idx: usize, ok: bool },
         Revoke,
+        TickWatchdog,
         TickToStale,
         TickToExpired,
         TickCooldownAndBackoff,
@@ -1218,6 +1354,13 @@ mod tests {
             }
             Action::RefreshOk { idx, rotated } => {
                 let fl = w.http_flights.remove(idx);
+                if w.slot.flight.is_none()
+                    && fl.flight_epoch == w.slot.epoch
+                    && !w.slot.pending_commits.iter().any(|c| !c.is_handshake)
+                    && w.slot.chain.grant().is_some_and(|g| g.refresh.is_none())
+                {
+                    m.post_watchdog_refresh_recoveries += 1;
+                }
                 let new_acc = w.mint('a');
                 let new_ref = if rotated {
                     w.ledger.insert(fl.refresh_tok, TokenState::Invalidated);
@@ -1242,6 +1385,13 @@ mod tests {
             }
             Action::RefreshInvalidGrant(idx) => {
                 let fl = w.http_flights.remove(idx);
+                if w.slot.flight.is_none()
+                    && fl.flight_epoch == w.slot.epoch
+                    && !w.slot.pending_commits.iter().any(|c| !c.is_handshake)
+                    && w.slot.chain.grant().is_some_and(|g| g.refresh.is_none())
+                {
+                    m.post_watchdog_refresh_recoveries += 1;
+                }
                 let e = w.slot.step(
                     w.now_mono,
                     w.now_unix,
@@ -1258,6 +1408,13 @@ mod tests {
             }
             Action::RefreshTransient(idx) => {
                 let fl = w.http_flights.remove(idx);
+                if w.slot.flight.is_none()
+                    && fl.flight_epoch == w.slot.epoch
+                    && !w.slot.pending_commits.iter().any(|c| !c.is_handshake)
+                    && w.slot.chain.grant().is_some_and(|g| g.refresh.is_none())
+                {
+                    m.post_watchdog_refresh_recoveries += 1;
+                }
                 let e = w.slot.step(
                     w.now_mono,
                     w.now_unix,
@@ -1285,35 +1442,91 @@ mod tests {
                 let job = w.pending_persists.remove(idx);
                 let mut effective_ok = false;
                 if ok {
-                    if w.disk.as_ref().is_none_or(|d| job.txn >= d.last_txn) {
+                    let fence_ok = w
+                        .disk
+                        .as_ref()
+                        .is_none_or(|d| (job.epoch, job.txn) > (d.last_epoch, d.last_txn));
+                    if fence_ok {
+                        if let Some(prev) = &w.disk {
+                            assert!(
+                                job.epoch >= prev.last_epoch,
+                                "N-M1 violated: lower-epoch write passed fence"
+                            );
+                        }
                         effective_ok = true;
                         if let Some(ref acc) = job.grant_access {
                             w.persisted_accesses.insert(acc.clone());
                         }
+                        w.committed_disk_epoch = w.committed_disk_epoch.max(job.epoch);
                         w.disk = Some(GhostDisk {
+                            last_epoch: job.epoch,
                             last_txn: job.txn,
                             has_grant: job.has_grant,
+                            has_refresh: job.has_refresh,
+                            access_id: job.grant_access,
                             has_endpoints: job.has_endpoints,
                             issuer_id: job.issuer_id,
                         });
+                    } else {
+                        m.stale_persist_fenced += 1;
                     }
                 } else {
                     m.persist_failures += 1;
                 }
-                let is_ref = w
+                let commit_info = w
                     .slot
                     .pending_commits
                     .iter()
                     .find(|c| c.txn == job.txn)
-                    .is_some_and(|c| !c.is_handshake && c.epoch == w.slot.epoch);
-                let old_acc = if is_ref {
-                    w.slot
-                        .chain
-                        .grant()
-                        .map(|g| g.access.expose(ExposeWitness::for_wire()).to_owned())
-                } else {
-                    None
-                };
+                    .map(|c| {
+                        (
+                            c.is_handshake,
+                            c.epoch == w.slot.epoch,
+                            Arc::clone(&c.issuer),
+                            c.grant.access.expose(ExposeWitness::for_wire()).to_owned(),
+                            c.grant
+                                .refresh
+                                .as_ref()
+                                .map(|r| r.expose(ExposeWitness::for_wire()).to_owned()),
+                        )
+                    });
+                let mut old_refresh_acc = None;
+                let mut same_issuer_dropped = Vec::new();
+                if let Some((is_hs, epoch_match, hs_iss, hs_acc, hs_ref)) = commit_info {
+                    if epoch_match {
+                        if !is_hs {
+                            old_refresh_acc = w
+                                .slot
+                                .chain
+                                .grant()
+                                .map(|g| g.access.expose(ExposeWitness::for_wire()).to_owned());
+                        } else if effective_ok {
+                            if hs_ref.is_none() {
+                                m.visited_refreshless_handshake_committed += 1;
+                            }
+                            if let Chain::Granted(cur_iss, cur_g) = &w.slot.chain {
+                                if cur_iss.same_grant_scope(&hs_iss) {
+                                    same_issuer_dropped.push(
+                                        cur_g.access.expose(ExposeWitness::for_wire()).to_owned(),
+                                    );
+                                    if let Some(r) = &cur_g.refresh {
+                                        same_issuer_dropped
+                                            .push(r.expose(ExposeWitness::for_wire()).to_owned());
+                                    }
+                                    m.same_issuer_silent_drops += 1;
+                                }
+                            }
+                        } else if let Chain::Granted(cur_iss, _) = &w.slot.chain {
+                            if cur_iss.same_grant_scope(&hs_iss) {
+                                same_issuer_dropped.push(hs_acc);
+                                if let Some(r) = hs_ref {
+                                    same_issuer_dropped.push(r);
+                                }
+                                m.same_issuer_silent_drops += 1;
+                            }
+                        }
+                    }
+                }
                 let e = w.slot.step(
                     w.now_mono,
                     w.now_unix,
@@ -1322,14 +1535,21 @@ mod tests {
                         ok: effective_ok,
                     },
                 );
-                if let Some(old) = old_acc {
+                if let Some(old) = old_refresh_acc {
                     w.ledger.insert(old, TokenState::Invalidated);
+                }
+                for tok in same_issuer_dropped {
+                    w.ledger.insert(tok, TokenState::SupersededSameIssuer);
                 }
                 w.apply_effects(e, m);
             }
             Action::Revoke => {
                 let e = w.slot.step(w.now_mono, w.now_unix, Event::Revoke);
                 w.apply_effects(e, m);
+            }
+            Action::TickWatchdog => {
+                w.now_mono += Duration::from_secs(46);
+                w.now_unix += 46;
             }
             Action::TickToStale => {
                 w.now_mono += Duration::from_secs(TEST_LIFETIME - TEST_MARGIN + 1);
@@ -1351,8 +1571,10 @@ mod tests {
             Action::Lease,
             Action::Upstream401Current,
             Action::Upstream401Stale,
-            Action::Revoke,
         ];
+        if w.pending_persists.len() < 3 {
+            acts.push(Action::Revoke);
+        }
         if w.handshakes.is_empty() && w.http_flights.len() < 2 && w.pending_persists.len() < 2 {
             acts.push(Action::StartHandshake {
                 issuer: 1,
@@ -1386,11 +1608,22 @@ mod tests {
                 Action::WatchdogPanic(i),
             ]);
         }
-        for i in 0..w.pending_persists.len().min(2) {
+        for i in 0..w.pending_persists.len() {
             acts.extend([
                 Action::PersistDone { idx: i, ok: true },
                 Action::PersistDone { idx: i, ok: false },
             ]);
+        }
+        if w.slot
+            .flight
+            .as_ref()
+            .is_some_and(|f| w.now_mono < f.deadline)
+            || w.slot.backoff_active(w.now_mono)
+            || w.slot
+                .last_forced_refresh
+                .is_some_and(|t| w.now_mono.saturating_duration_since(t) < FORCED_REFRESH_COOLDOWN)
+        {
+            acts.push(Action::TickWatchdog);
         }
         match w.slot.freshness(w.now_mono, TEST_MARGIN) {
             Freshness::Fresh => acts.push(Action::TickToStale),
@@ -1408,14 +1641,17 @@ mod tests {
     }
 
     #[test]
-    fn exhaustive_bisimilar_bfs_model_check_with_token_conservation() {
+    fn bfs_exhaustive_model_check_with_token_conservation() {
         let mut metrics = BfsMetrics::default();
         let init = World::new(Instant::now());
         let mut visited = HashSet::from([init.canonical_key()]);
         let mut queue = VecDeque::from([init]);
         while let Some(w) = queue.pop_front() {
             metrics.states += 1;
-            if let Chain::Granted(_, g) = &w.slot.chain {
+            if let Chain::Granted(iss, g) = &w.slot.chain {
+                if issuer_id(iss) == 2 {
+                    metrics.visited_issuer2_granted += 1;
+                }
                 if g.refresh.is_none() && !w.slot.is_refresh_in_flight() {
                     metrics.active_no_refresh += 1;
                 }
@@ -1430,15 +1666,163 @@ mod tests {
                 }
             }
         }
+        assert!(metrics.states >= 500, "too few states: {metrics:?}");
+        assert!(metrics.active_no_refresh > 0);
         assert!(
-            metrics.states >= 50
-                && metrics.active_no_refresh > 0
-                && metrics.watchdog_recoveries > 0
-                && metrics.persist_failures > 0
-                && metrics.orphan_or_displaced_revokes > 0
+            metrics.visited_issuer2_granted > 0,
+            "BFS never reached issuer 2 granted: {metrics:?}"
         );
+        assert!(
+            metrics.visited_refreshless_handshake_committed > 0,
+            "BFS never committed refreshless handshake: {metrics:?}"
+        );
+        assert!(metrics.watchdog_recoveries > 0);
+        assert!(
+            metrics.post_watchdog_refresh_recoveries > 0,
+            "BFS never exercised post-watchdog same-epoch refresh recovery: {metrics:?}"
+        );
+        assert!(metrics.persist_failures > 0);
+        assert!(
+            metrics.stale_persist_fenced > 0,
+            "BFS never exercised epoch-fenced stale persist rejection: {metrics:?}"
+        );
+        assert!(
+            metrics.same_issuer_silent_drops > 0,
+            "BFS never exercised same-issuer silent drop (N-H1): {metrics:?}"
+        );
+        assert!(metrics.orphan_or_displaced_revokes > 0);
         assert_eq!(metrics.conservation_checks, metrics.transitions);
         eprintln!("BFS_METRICS: {metrics:?}");
+    }
+
+    #[test]
+    fn post_watchdog_same_epoch_refresh_recovers_cleanly_without_double_backoff() {
+        let t0 = Instant::now();
+        let u0 = 1_750_000_000u64;
+        let iss = test_issuer(1);
+
+        // Helper: commit initial grant with expires_in = 0 (must floor to 1s -> Fresh at t0!).
+        let mk_slot = || {
+            let mut slot = Slot::new([0x11; 32], Chain::Unpinned);
+            let e = slot.step(
+                t0,
+                u0,
+                Event::HandshakeCommit {
+                    start_epoch: 0,
+                    issuer: Arc::clone(&iss),
+                    tokens: OAuthTokens {
+                        access: Secret::new(Zeroizing::new("a0".into())),
+                        refresh: Some(Secret::new(Zeroizing::new("r0".into()))),
+                        expires_in: Some(0),
+                    },
+                },
+            );
+            let txn = match &e[0] {
+                Effect::Persist { epoch: 1, txn, .. } => *txn,
+                other => panic!("expected Persist at post-commit epoch 1, got {other:?}"),
+            };
+            slot.step(t0, u0, Event::Persisted { txn, ok: true });
+            assert_eq!(slot.freshness(t0, TEST_MARGIN), Freshness::Fresh);
+            assert_eq!(slot.chain.grant().unwrap().lifetime_secs, Some(1));
+            slot
+        };
+
+        // Case 1: Late Ok after check_watchdog -> accepted cleanly, NOT self-revoked!
+        let mut s1 = mk_slot();
+        let t_exp = t0 + Duration::from_secs(2);
+        let e = s1.step(t_exp, u0 + 2, Event::Lease(TEST_MARGIN));
+        let job = e
+            .into_iter()
+            .find_map(|x| match x {
+                Effect::SpawnRefresh(j) => Some(j),
+                _ => None,
+            })
+            .expect("spawn refresh");
+        let t_late = t_exp + Duration::from_secs(46);
+        assert!(s1.check_watchdog(t_late));
+        assert_eq!(s1.backoff_failures, 1);
+        let e = s1.step(
+            t_late,
+            u0 + 48,
+            Event::RefreshHttpDone {
+                flight_epoch: job.flight_epoch,
+                issuer: Arc::clone(&iss),
+                outcome: RefreshHttpOutcome::Ok(OAuthTokens {
+                    access: Secret::new(Zeroizing::new("a1".into())),
+                    refresh: Some(job.refresh),
+                    expires_in: Some(3600),
+                }),
+            },
+        );
+        assert!(!e.iter().any(|x| matches!(x, Effect::RevokeRemote(_))));
+        let txn = e
+            .iter()
+            .find_map(|x| match x {
+                Effect::Persist { epoch, txn, .. } => Some((*epoch, *txn)),
+                _ => None,
+            })
+            .expect("staged persist");
+        assert_eq!(txn.0, 1);
+        s1.step(
+            t_late,
+            u0 + 48,
+            Event::Persisted {
+                txn: txn.1,
+                ok: true,
+            },
+        );
+        assert!(s1.chain.grant().unwrap().refresh.is_some());
+        assert_eq!(s1.backoff_failures, 0);
+
+        // Case 2: Late Transient after check_watchdog -> restores refresh WITHOUT double backoff!
+        let mut s2 = mk_slot();
+        let e = s2.step(t_exp, u0 + 2, Event::Lease(TEST_MARGIN));
+        let job = e
+            .into_iter()
+            .find_map(|x| match x {
+                Effect::SpawnRefresh(j) => Some(j),
+                _ => None,
+            })
+            .unwrap();
+        assert!(s2.check_watchdog(t_late));
+        assert_eq!(s2.backoff_failures, 1);
+        let e = s2.step(
+            t_late,
+            u0 + 48,
+            Event::RefreshHttpDone {
+                flight_epoch: job.flight_epoch,
+                issuer: Arc::clone(&iss),
+                outcome: RefreshHttpOutcome::Transient("timeout".into(), job.refresh),
+            },
+        );
+        assert!(!e.iter().any(|x| matches!(x, Effect::RevokeRemote(_))));
+        assert!(s2.chain.grant().unwrap().refresh.is_some());
+        assert_eq!(s2.backoff_failures, 1, "must not double-increment backoff");
+
+        // Case 3: Late InvalidGrant after check_watchdog -> clears Stage 3 & persists!
+        let mut s3 = mk_slot();
+        let e = s3.step(t_exp, u0 + 2, Event::Lease(TEST_MARGIN));
+        let job = e
+            .into_iter()
+            .find_map(|x| match x {
+                Effect::SpawnRefresh(j) => Some(j),
+                _ => None,
+            })
+            .unwrap();
+        assert!(s3.check_watchdog(t_late));
+        let e = s3.step(
+            t_late,
+            u0 + 48,
+            Event::RefreshHttpDone {
+                flight_epoch: job.flight_epoch,
+                issuer: Arc::clone(&iss),
+                outcome: RefreshHttpOutcome::InvalidGrant("invalid_grant".into(), job.refresh),
+            },
+        );
+        assert!(s3.chain.grant().is_none());
+        assert!(e
+            .iter()
+            .any(|x| matches!(x, Effect::Persist { epoch: 2, .. })));
     }
 
     #[test]
