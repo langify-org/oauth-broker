@@ -20,6 +20,8 @@
 #     systemd `LoadCredential=`):
 #       storage.key                   (32-byte raw/hex/base64 vault encryption key)
 #       operator.token                (operator web UI login/API token, >= 32 bytes)
+#     Generate tokens from a CSPRNG, e.g. `openssl rand -base64 48`; the broker can
+#     only check their length.
 #       claude.token                  (inbound proxy token for `claude` client, >= 32 bytes)
 #       codex.token                   (inbound proxy token for `codex` client, >= 32 bytes)
 #       google-personal.client_secret (Google OAuth client secret for personal account)
@@ -104,7 +106,8 @@ in
       server = {
         # Bind proxy to the container's Tailnet/WireGuard IP so client Bearer tokens
         # stay on an encrypted private mesh (or bind `127.0.0.1:8090` behind Tailscale
-        # Serve). Avoid plaintext `0.0.0.0:8090` with `openFirewall = true`.
+        # Serve). Avoid plaintext `0.0.0.0:8090` with `openFirewall = true`: the broker
+        # serves plain HTTP and warns at startup about a wildcard bind.
         proxy_listen = "100.64.0.10:8090";
         ui_listen = "127.0.0.1:8092";
         refresh_margin_secs = 300;
@@ -121,12 +124,17 @@ in
       ui = {
         # Public tailnet HTTPS URL (e.g. Tailscale Serve forwarding to 127.0.0.1:8092)
         # used to build default OAuth callback URLs (`{public_base_url}/auth/callback/{id}`).
+        # Keep this hostname for the broker alone: cookies are scoped by host, not port,
+        # so any other service on it would receive the operator session cookie.
         public_base_url = "https://homelab.example.ts.net";
         title = "Homelab OAuth Broker";
         operator_token_file = "operator.token";
       };
 
-      # Per-client least-privilege route allowlists.
+      # Per-client least-privilege route allowlists. The boundary is the credential, not
+      # the path: `codex` is kept off the personal Google account because that account is
+      # a separate credential. Within one credential, a client can reach whatever the
+      # upstream accepts on its routes.
       clients = {
         claude = {
           token_file = "claude.token";

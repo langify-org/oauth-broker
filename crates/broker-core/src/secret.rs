@@ -1,12 +1,9 @@
-use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -17,9 +14,10 @@ use zeroize::Zeroizing;
 use crate::spec::SecretPath;
 
 pub(crate) const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
-pub(crate) const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
-pub(crate) const AUTH_MAX_FAILURES: usize = 10;
-pub(crate) const SESSION_TTL_SECS: u64 = 30 * 86_400;
+/// Operator session lifetime. Deliberately short: the UI is used episodically (connect,
+/// re-login, revoke) and browsers send the session cookie to every service on the same
+/// host regardless of port, so a long-lived cookie is a long-lived leak window.
+pub const SESSION_TTL_SECS: u64 = 12 * 3600;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SecretError {
@@ -41,14 +39,6 @@ pub(crate) enum SecretError {
     Rng(String),
     #[error("duplicate secret token detected")]
     DuplicateToken,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum AuthGateError {
-    #[error("invalid operator token")]
-    InvalidToken,
-    #[error("too many failed authentication attempts")]
-    RateLimited,
 }
 
 pub(crate) trait SecretKind {}
@@ -274,12 +264,16 @@ impl KeyedVerifier {
     }
 }
 
-/// Unified operator token rate-limiter and vault-backed revocable HMAC session gate.
+/// Operator token verifier and vault-backed revocable HMAC session gate.
+///
+/// There is deliberately no failure limiter. One that keeps verifying while it rejects
+/// slows no guess down; one that stops verifying lets any anonymous peer lock the operator
+/// out. Guessing resistance is therefore the entropy of the operator token alone (generate
+/// it with a CSPRNG; see docs/configuration.md).
 pub(crate) struct AuthGate {
     verifier: Option<KeyedVerifier>,
     session_key: Zeroizing<[u8; 32]>,
     session_epoch: AtomicU64,
-    failures: Mutex<VecDeque<Instant>>,
 }
 
 impl AuthGate {
@@ -288,36 +282,16 @@ impl AuthGate {
             verifier,
             session_key: Zeroizing::new(session_key),
             session_epoch: AtomicU64::new(epoch),
-            failures: Mutex::new(VecDeque::with_capacity(AUTH_MAX_FAILURES)),
         }
     }
     pub(crate) fn is_unauthenticated(&self) -> bool {
         self.verifier.is_none()
     }
-    /// Checks verifier constant-time FIRST so brute-force spam can never lock out the operator.
-    pub(crate) fn verify_operator(
-        &self,
-        candidate: &str,
-        now: Instant,
-    ) -> Result<(), AuthGateError> {
-        let Some(ref v) = self.verifier else {
-            return Ok(());
-        };
-        if v.verify(candidate.as_bytes()).is_some() {
-            return Ok(());
-        }
-        let mut q = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        while q
-            .front()
-            .is_some_and(|&t| now.saturating_duration_since(t) >= AUTH_FAILURE_WINDOW)
-        {
-            q.pop_front();
-        }
-        if q.len() >= AUTH_MAX_FAILURES {
-            return Err(AuthGateError::RateLimited);
-        }
-        q.push_back(now);
-        Err(AuthGateError::InvalidToken)
+    /// Constant-time operator token check (always `true` in unauthenticated loopback mode).
+    pub(crate) fn verify_operator(&self, candidate: &str) -> bool {
+        self.verifier
+            .as_ref()
+            .is_none_or(|v| v.verify(candidate.as_bytes()).is_some())
     }
     pub(crate) fn mint_session(&self, now_unix: u64) -> String {
         let epoch = self.session_epoch.load(Ordering::Acquire);
@@ -335,7 +309,10 @@ impl AuthGate {
         let (Ok(epoch), Ok(exp_unix)) = (ep.parse::<u64>(), exp.parse::<u64>()) else {
             return false;
         };
-        if epoch != self.session_epoch.load(Ordering::Acquire) || now_unix >= exp_unix {
+        // The lifetime bound is checked here as well as at minting, so no cookie — including
+        // one minted under an earlier, longer TTL — outlives `SESSION_TTL_SECS` from now.
+        let live = now_unix < exp_unix && exp_unix - now_unix <= SESSION_TTL_SECS;
+        if epoch != self.session_epoch.load(Ordering::Acquire) || !live {
             return false;
         }
         let Ok(sig) = URL_SAFE_NO_PAD.decode(sig_s) else {
@@ -427,29 +404,22 @@ mod tests {
     }
 
     #[test]
-    fn auth_gate_rate_limits_failures_without_locking_out_valid_operator() {
+    fn auth_gate_verifies_operator_token_and_never_locks_out() {
         let valid_tok = "operator-secret-token-32-bytes-minimum-ok";
         let gate = AuthGate::new(
             Some(KeyedVerifier::single(valid_tok.as_bytes()).unwrap()),
             [0x11u8; 32],
             1,
         );
-        let t0 = Instant::now();
-        for _ in 0..AUTH_MAX_FAILURES {
-            assert_eq!(
-                gate.verify_operator("wrong", t0),
-                Err(AuthGateError::InvalidToken)
-            );
+        // No amount of failed guesses changes the outcome for the real token.
+        for _ in 0..100 {
+            assert!(!gate.verify_operator("wrong"));
         }
-        assert_eq!(
-            gate.verify_operator("wrong", t0),
-            Err(AuthGateError::RateLimited)
-        );
-        assert_eq!(gate.verify_operator(valid_tok, t0), Ok(()));
-        assert_eq!(
-            gate.verify_operator("wrong", t0 + AUTH_FAILURE_WINDOW),
-            Err(AuthGateError::InvalidToken)
-        );
+        assert!(gate.verify_operator(valid_tok));
+        assert!(!gate.is_unauthenticated());
+
+        let open = AuthGate::new(None, [0x11u8; 32], 1);
+        assert!(open.is_unauthenticated() && open.verify_operator("anything"));
     }
 
     #[test]
@@ -462,6 +432,11 @@ mod tests {
         assert!(gate.verify_session(&cookie, now + SESSION_TTL_SECS - 1));
         assert!(!gate.verify_session(&cookie, now + SESSION_TTL_SECS));
         assert!(!gate.verify_session(&format!("{cookie}x"), now));
+        // A correctly signed cookie that claims more lifetime than the TTL allows (e.g. one
+        // minted by a build with a longer TTL) is rejected until it falls inside the bound.
+        assert!(!gate.verify_session(&cookie, now - 1));
+        assert!(gate.verify_session(&gate.mint_session(now + 60), now + 60));
+        assert!(!gate.verify_session(&gate.mint_session(now + 60), now));
 
         let parts: Vec<&str> = cookie.split('.').collect();
         assert_eq!(parts.len(), 4);

@@ -17,7 +17,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use broker_core::{
     empty_body, full_body, open, parse_endpoints_fingerprint_hex, BeginOutcome, CredentialId,
-    CredentialStateKind, Dataplane, LoginError, Operator, Parsed, ProxyBody, Spec,
+    CredentialStateKind, Dataplane, LoginError, Operator, Parsed, ProxyBody, RemoteRevocation,
+    Spec,
 };
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -58,6 +59,10 @@ struct MockAsState {
     revoke_entered: Arc<Notify>,
     revoke_release: Arc<Notify>,
     hold_revoke: Arc<AtomicBool>,
+    /// `/revoke` answers 503 without revoking anything.
+    fail_revoke: Arc<AtomicBool>,
+    /// Metadata omits `revocation_endpoint` (RFC 7009 support is optional).
+    hide_revocation_endpoint: Arc<AtomicBool>,
 }
 
 impl MockAsState {
@@ -82,6 +87,8 @@ impl MockAsState {
             revoke_entered: Arc::new(Notify::new()),
             revoke_release: Arc::new(Notify::new()),
             hold_revoke: Arc::new(AtomicBool::new(false)),
+            fail_revoke: Arc::new(AtomicBool::new(false)),
+            hide_revocation_endpoint: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -115,7 +122,7 @@ async fn as_metadata(State(st): State<MockAsState>) -> Json<Value> {
     } else {
         format!("{}/token", st.base_url)
     };
-    Json(json!({
+    let mut meta = json!({
         "issuer": st.base_url,
         "authorization_endpoint": format!("{}/authorize", st.base_url),
         "token_endpoint": token_ep,
@@ -123,7 +130,11 @@ async fn as_metadata(State(st): State<MockAsState>) -> Json<Value> {
         "registration_endpoint": format!("{}/register", st.base_url),
         "code_challenge_methods_supported": ["S256"],
         "authorization_response_iss_parameter_supported": true
-    }))
+    });
+    if st.hide_revocation_endpoint.load(Ordering::SeqCst) {
+        meta.as_object_mut().unwrap().remove("revocation_endpoint");
+    }
+    Json(meta)
 }
 
 async fn as_register(State(st): State<MockAsState>, Json(_body): Json<Value>) -> Response {
@@ -224,6 +235,9 @@ async fn as_revoke(
     if st.hold_revoke.load(Ordering::SeqCst) {
         st.revoke_entered.notify_waiters();
         st.revoke_release.notified().await;
+    }
+    if st.fail_revoke.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE;
     }
     let tok = form.get("token").cloned().unwrap_or_default();
     let hint = form.get("token_type_hint").cloned().unwrap_or_default();
@@ -684,8 +698,12 @@ async fn m2_revoke_during_non_rotating_refresh_and_relogin_supersede_revoke() {
     let req_task = tokio::spawn(async move { dp_clone.handle(authed_get("/svc/wait")).await });
     as_st.refresh_entered.notified().await;
 
-    // Revoke while refresh HTTP is still paused.
-    op.revoke(&proof, &id).await.unwrap();
+    // Revoke while refresh HTTP is still paused. The provider acknowledges acc-6, but the
+    // refresh token is still on the wire, so the revoke as a whole cannot be `Confirmed`.
+    assert_eq!(
+        op.revoke(&proof, &id).await.unwrap(),
+        RemoteRevocation::Unconfirmed
+    );
     // Release the paused non-rotating refresh -> orphan must revoke BOTH new access AND kept ref-6!
     as_st.refresh_release.notify_waiters();
     let _ = req_task.await.unwrap();
@@ -717,27 +735,25 @@ async fn m2_revoke_during_non_rotating_refresh_and_relogin_supersede_revoke() {
 }
 
 #[tokio::test]
-async fn m3_operator_rate_limit_non_dos_and_logout_epoch_revocation() {
+async fn m3_operator_auth_never_locks_out_and_logout_epoch_revocation() {
     let (as_st, _) = spawn_mock_as().await;
     let (_, up_addr) = spawn_mock_upstream().await;
     let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
 
     let old_cookie = {
         let (_, op, _) = fix.open();
-        // 10 failures on check_operator_bearer hit rate limit on 11th..15th.
-        for _ in 0..10 {
+        // There is no failure limiter: guessing is defeated by token entropy, and a limiter
+        // an anonymous peer can trip would only hand them a way to lock the operator out.
+        for _ in 0..50 {
             assert_eq!(
                 op.check_operator_bearer("wrong-token").unwrap_err(),
                 LoginError::InvalidToken
             );
-        }
-        for _ in 0..5 {
             assert_eq!(
-                op.check_operator_bearer("wrong-token").unwrap_err(),
-                LoginError::RateLimited
+                op.login("wrong-token").unwrap_err(),
+                LoginError::InvalidToken
             );
         }
-        // Valid operator token is NEVER locked out (non-DoS AuthGate)!
         assert!(op.check_operator_bearer(OP_TOKEN).is_ok());
         let (cookie, proof) = op.login(OP_TOKEN).unwrap();
         assert!(op.check_session(&cookie).is_some());
@@ -848,7 +864,10 @@ async fn dcr_persistence_1click_manual_paste_strict_iss_and_reactive_401_modes()
         .unwrap();
 
     // 2. Revoke preserves DCR registration (Stage 1 & 2) -> next begin reuses same DCR client_id!
-    op.revoke(&proof, &id).await.unwrap();
+    assert_eq!(
+        op.revoke(&proof, &id).await.unwrap(),
+        RemoteRevocation::Confirmed
+    );
     let authorize_url3 = match op.begin(&proof, &id, &flow, None).await.unwrap() {
         BeginOutcome::Redirect { authorize_url, .. } => authorize_url,
         other => panic!("expected 1-click Redirect after revoke, got {other:?}"),
@@ -1187,6 +1206,63 @@ async fn fresh_l3_same_issuer_relogin_drops_stale_refresh_orphan_without_rfc7009
         op.status(&proof).credentials[0].state,
         CredentialStateKind::Active
     );
+}
+
+/// "Forgotten by the broker" and "dead at the provider" are different facts. `revoke`
+/// always achieves the first; its return value says what is known about the second.
+#[tokio::test]
+async fn revoke_reports_what_the_provider_confirmed_not_what_was_attempted() {
+    let id = CredentialId::from_str("oauth").unwrap();
+    let needs_login = |op: &Operator, proof: &broker_core::SessionProof| {
+        op.status(proof).credentials[0].state == CredentialStateKind::NeedsLogin
+    };
+
+    let (as_st, _) = spawn_mock_as().await;
+    let (_, up_addr) = spawn_mock_upstream().await;
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
+    let (_dp, op, _shutdown) = fix.open();
+    let (_, proof) = op.login(OP_TOKEN).unwrap();
+
+    // Nothing stored yet: nothing to revoke, nothing sent.
+    assert_eq!(
+        op.revoke(&proof, &id).await.unwrap(),
+        RemoteRevocation::NothingToRevoke
+    );
+    assert!(as_st.revoked_tokens.lock().unwrap().is_empty());
+
+    // Provider acknowledges both tokens.
+    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    assert_eq!(
+        op.revoke(&proof, &id).await.unwrap(),
+        RemoteRevocation::Confirmed
+    );
+    assert_eq!(as_st.revoked_tokens.lock().unwrap().len(), 2);
+    assert!(needs_login(&op, &proof));
+
+    // Provider refuses: the grant is still forgotten locally, and the caller is told the
+    // tokens may live on.
+    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    as_st.fail_revoke.store(true, Ordering::SeqCst);
+    assert_eq!(
+        op.revoke(&proof, &id).await.unwrap(),
+        RemoteRevocation::Unconfirmed
+    );
+    assert_eq!(as_st.revoked_tokens.lock().unwrap().len(), 2);
+    assert!(needs_login(&op, &proof));
+
+    // Provider offers no revocation endpoint at all (it is optional in RFC 8414).
+    let (as_st, _) = spawn_mock_as().await;
+    as_st.hide_revocation_endpoint.store(true, Ordering::SeqCst);
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
+    let (_dp, op, _shutdown) = fix.open();
+    let (_, proof) = op.login(OP_TOKEN).unwrap();
+    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    assert_eq!(
+        op.revoke(&proof, &id).await.unwrap(),
+        RemoteRevocation::NoEndpoint
+    );
+    assert!(as_st.revoked_tokens.lock().unwrap().is_empty());
+    assert!(needs_login(&op, &proof));
 }
 
 #[tokio::test]

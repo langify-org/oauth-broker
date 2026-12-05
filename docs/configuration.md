@@ -7,12 +7,12 @@ Back to [README](../README.md) · See also [Architecture](architecture.md)
 ## CLI Reference
 
 Both subcommands accept `-c, --config <PATH>` (falling back to `OAUTH_BROKER_CONFIG`).
-Set `RUST_LOG` to adjust tracing verbosity (default: `info`).
+Set `RUST_LOG` to adjust tracing verbosity (default: `info`). Security-relevant events use the `oauth_broker::audit` target (see [Audit Log](#audit-log)); `RUST_LOG=warn,oauth_broker::audit=info` keeps the audit trail and little else.
 Relative secret file paths resolve against `$CREDENTIALS_DIRECTORY` (systemd `LoadCredential=`) when set.
 
 | Command | Flags | Behavior |
 |---|---|---|
-| `oauth-broker serve` | `-c, --config <PATH>` | Load secrets and open the AEAD vault inside `broker-core`, run `proxy_listen` + `ui_listen` until `SIGINT`/`SIGTERM` (10s HTTP drain, then 15s in-flight refresh drain via `ShutdownHandle::drain`). |
+| `oauth-broker serve` | `-c, --config <PATH>` | Load secrets and open the AEAD vault inside `broker-core`, run `proxy_listen` + `ui_listen` until `SIGINT`/`SIGTERM` (10s HTTP drain, then 15s in-flight refresh drain via `ShutdownHandle::drain`). Listeners speak plain HTTP/1.1; a connection that does not deliver a complete request head within 30 s (first request or idle keep-alive) is closed. Startup logs a warning when the configuration leans on a deployment assumption (wildcard `proxy_listen`, non-loopback `ui_listen`, subpath `public_base_url`). |
 | `oauth-broker check` | `-c, --config <PATH>`, `--offline` | Parse TOML directly into `Spec<Parsed>` and validate invariants; without `--offline`, also runs `Spec::check_secret_files` non-destructively (verifying `storage.dir` if present, vault key format, `>= 32B` operator/client tokens, client token uniqueness, and secret file readability `<= 64 KiB` without acquiring `vault.lock`). |
 
 ```bash
@@ -38,8 +38,8 @@ Optional section; every field has a default.
 
 | Field | Type | Default | Constraints |
 |---|---|---|---|
-| `proxy_listen` | `SocketAddr` | `"127.0.0.1:8090"` | Must differ from `ui_listen` |
-| `ui_listen` | `SocketAddr` | `"127.0.0.1:8092"` | Must differ from `proxy_listen` |
+| `proxy_listen` | `SocketAddr` | `"127.0.0.1:8090"` | Must differ from `ui_listen`. Plain HTTP: bind loopback or a private-overlay address |
+| `ui_listen` | `SocketAddr` | `"127.0.0.1:8092"` | Must differ from `proxy_listen`. Plain HTTP: keep it loopback behind a TLS-terminating proxy |
 | `refresh_margin_secs` | integer | `300` | Proactive refresh window (`>= 1`, capped at `lifetime / 2`) |
 | `pending_auth_ttl_secs` | integer | `600` | Pending OAuth `state`/PKCE TTL (`30..=3600`) |
 | `connect_timeout_secs` | integer | `10` | Upstream TCP/TLS connect timeout (`>= 1`) |
@@ -60,9 +60,9 @@ Required section (fail-closed authentication).
 
 | Field | Type | Default | Constraints |
 |---|---|---|---|
-| `public_base_url` | `PublicBaseUrl` | *(required)* | `https://` or loopback IP `http://` (no `http://localhost`, query, or fragment); optional clean subpath (e.g. `https://auth.example.com/broker`) mounts the UI at that subpath while keeping `/healthz` at root and subpath |
+| `public_base_url` | `PublicBaseUrl` | *(required)* | `https://` or loopback IP `http://` (no `http://localhost`, query, or fragment); optional clean subpath (e.g. `https://auth.example.com/broker`) mounts the UI at that subpath while keeping `/healthz` at root and subpath. Give the UI a hostname of its own: cookies are host-scoped, so every service on that hostname (any port) receives the session cookie, and a subpath additionally trusts every application on the origin |
 | `title` | string | `"OAuth Broker"` | Must not be blank |
-| `operator_token_file` | `SecretPath` | — | XOR with `allow_unauthenticated = true`; token must be `>= 32` bytes (rotating and restarting automatically invalidates all existing session cookies) |
+| `operator_token_file` | `SecretPath` | — | XOR with `allow_unauthenticated = true`; token must be `>= 32` bytes — length is all the broker can check, so generate it from a CSPRNG, e.g. `openssl rand -base64 48` (rotating and restarting automatically invalidates all existing session cookies) |
 | `allow_unauthenticated` | bool | `false` | XOR with `operator_token_file`; permitted **only** when `server.ui_listen` is loopback **and** `ui.public_base_url` is loopback HTTP (`http://127.0.0.1...` or `http://[::1]...`) |
 
 ### `[clients.<name>]`
@@ -71,8 +71,8 @@ Required non-empty map defining authenticated proxy clients and least-privilege 
 
 | Field | Type | Default | Constraints |
 |---|---|---|---|
-| `token_file` | `SecretPath` | *(required)* | Inbound proxy Bearer token (`>= 32` bytes; duplicate tokens across clients rejected at startup) |
-| `routes` | string[] | *(required)* | Either `["*"]` (wildcard, not combinable with prefixes) or a non-empty list of configured route prefixes |
+| `token_file` | `SecretPath` | *(required)* | Inbound proxy Bearer token (`>= 32` bytes from a CSPRNG; duplicate tokens across clients rejected at startup) |
+| `routes` | string[] | *(required)* | Either `["*"]` (wildcard, not combinable with prefixes) or a non-empty list of configured route prefixes; a withheld route must be an enforceable boundary (see the route rules below) |
 
 ### `[credentials.<id>]`
 
@@ -117,7 +117,9 @@ Required non-empty map matched longest-prefix-first on path-segment boundaries (
 | `upstream` | `OutboundUrl` | *(required)* | Target base URL (clean path, no query string); matched prefix is rewritten via `CleanPath` preserving trailing slashes and request query strings |
 | `extra_headers` | table | `{}` | Static non-secret headers; forbids `Host`, `Authorization`, `Cookie`, `Content-Length`, hop-by-hop headers, and colliding with the credential's `InjectAs.header` |
 
-Route `<prefix>` must start with `/`, omit trailing `/` (except `"/"`), pass `CleanPath` (canonicalizing RFC 3986 unreserved `%xx` escapes while rejecting `//`, `.`, `..`, `%2e%2e`, `..;`, `\`, `%2f`, `%5c`, `%00`, `?`, `#`, whitespace, and control chars), and cannot equal or sit under `/healthz`. Non-dot matrix parameters (e.g. `;v=1`) are preserved verbatim; avoid relying solely on nested route prefixes for ACL isolation if an upstream strips path-segment matrix parameters.
+Route `<prefix>` must start with `/`, omit trailing `/` (except `"/"`), pass `CleanPath` (canonicalizing RFC 3986 unreserved `%xx` escapes while rejecting `//`, `.`, `..`, `%2e%2e`, `..;`, `\`, `%2f`, `%5c`, `%00`, `?`, `#`, whitespace, and control chars), and cannot equal or sit under `/healthz`. Non-dot matrix parameters (e.g. `;v=1`) are preserved verbatim.
+
+**What a route allow-list separates.** A client allowed on a route may send any method, any path below the prefix, any query, and any header the upstream accepts, with the route's credential injected: the credential's own scope is the privilege boundary, and an upstream that echoes request headers will echo the credential. An allow-list therefore separates *authorities* — credentials and upstream origins — not paths inside one of them, because which spellings of a path are equivalent (`/Admin`, `/admin;v=1`, reserved escapes) is the upstream's decision. `Spec::validate` rejects a configuration in which a client holds route `P` but is denied route `Q` while `Q` forwards nothing `P` cannot: same credential, same upstream origin, `Q`'s upstream path under `P`'s, and no `extra_headers` entry pinned by `P` that `Q` lacks. Grant `Q` as well, or give it a separate credential.
 
 ### Complete `config.toml` Example
 
@@ -179,16 +181,54 @@ When `ui.public_base_url` includes a subpath (e.g. `/broker`), all UI and `/api/
 | Listener | Endpoint | Auth & Guards | Behavior |
 |---|---|---|---|
 | `proxy_listen` | `GET /healthz` | None | `200 OK` JSON `{"status":"ok"}` |
-| `proxy_listen` | `/*` | Client Bearer (checked before routing) + route allowlist | Streaming reverse proxy (`401` inbound auth only; `400` bad `CleanPath`; `403` scope; `404` unmatched route; `405` `TRACE`/`CONNECT`; `304` passed through; `503` needs login / streaming refresh / busy; `502` upstream error / `301`–`308` redirect / unrecovered `401`) |
+| `proxy_listen` | `/*` | Client Bearer (checked before routing) + route allowlist | Streaming reverse proxy (`401` inbound auth only; `400` bad `CleanPath`; `403` scope; `404` unmatched route; `405` `TRACE`/`CONNECT`; `304` passed through; `503` needs login / streaming refresh / busy; `502` upstream error / `301`–`308` redirect / unrecovered `401`); every authenticated request is recorded in the [audit log](#audit-log) |
 | `ui_listen` | `GET /healthz` | None | `200 OK` JSON `{"status":"ok"}` |
-| `ui_listen` | `GET /api/status` | `Host` + (session cookie OR operator Bearer via verify-first `AuthGate` rate limiter OR unauth loopback) | `200 OK` secret-free JSON (`429` + `Retry-After: 60` if rate-limited; `credentials[]` with `id`, `kind`, `routes`, `state`, `expires_at`, `has_refresh_token`, `has_dcr_registration`, `pinned_endpoints`, `last_error`, `backoff_active`, `manual_paste`) |
-| `ui_listen` | `GET /login`, `POST /login` | `Host` (+ `Origin`/`Sec-Fetch-Site` on `POST`) | Operator login (verify-first constant-time check before 10 fails/60s failure window) issuing 30d revocable session cookie (`__Host-broker_session` on HTTPS, `broker_session` on loopback HTTP) |
-| `ui_listen` | `POST /logout` | `Host` + `Origin`/`Sec-Fetch-Site` | Atomically persists incremented `session_epoch` to the vault before updating in-memory `AuthGate` (revoking **all** active sessions durably), and always expires the browser session cookie (`Max-Age=0`) even on vault error |
+| `ui_listen` | `GET /api/status` | `Host` + (session cookie OR constant-time-verified operator Bearer OR unauth loopback) | `200 OK` secret-free JSON (`401` otherwise: there is no failure limiter and no `429`; `credentials[]` with `id`, `kind`, `routes`, `state`, `expires_at`, `has_refresh_token`, `has_dcr_registration`, `pinned_endpoints`, `last_error`, `backoff_active`, `manual_paste`) |
+| `ui_listen` | `GET /login`, `POST /login` | `Host` (+ [provenance](#request-provenance-csrf) on `POST`) | Operator login (constant-time check; a wrong token is always `401`) issuing a 12 h revocable session cookie (`__Host-broker_session` on HTTPS, `__Secure-broker_session` with `Path=<subpath>` on an HTTPS subpath, `broker_session` on loopback HTTP) |
+| `ui_listen` | `POST /logout` | `Host` + provenance | Atomically persists incremented `session_epoch` to the vault before updating in-memory `AuthGate` (revoking **all** active sessions durably), and always expires the browser session cookie (`Max-Age=0`) even on vault error |
 | `ui_listen` | `GET /` | `Host` + browser session | Zero-JS HTML credential dashboard |
-| `ui_listen` | `POST /auth/start/{id}` | `Host` + `Origin`/`Sec-Fetch-Site` + session | Interactive discovery, confirmation screen (on first/changed endpoints), DCR, flow cookie (`__Host-broker_flow` on HTTPS, `broker_flow` on loopback HTTP; 15m TTL refreshed on reuse) + redirect or manual-paste form |
+| `ui_listen` | `POST /auth/start/{id}` | `Host` + provenance + session | Interactive discovery, confirmation screen (on first/changed endpoints), DCR, flow cookie (`__Host-broker_flow` / `__Secure-broker_flow` / `broker_flow` by the same rule as the session cookie; 15m TTL refreshed on reuse) + redirect or manual-paste form |
 | `ui_listen` | `GET /auth/callback/{id}` | `Host` + session + flow cookie | OAuth 2.1 callback (PKCE S256 + strict RFC 9207 `iss` + vault persist) |
-| `ui_listen` | `POST /auth/paste/{id}` | `Host` + `Origin`/`Sec-Fetch-Site` + session + flow cookie | Complete loopback `redirect_uri` flow by pasting callback URL or query |
-| `ui_listen` | `POST /auth/revoke/{id}` | `Host` + `Origin`/`Sec-Fetch-Site` + session | Revoke Stage 3 grant + RFC 7009 best-effort (preserves Stage 1 endpoints & Stage 2 DCR registration) |
+| `ui_listen` | `POST /auth/paste/{id}` | `Host` + provenance + session + flow cookie | Complete loopback `redirect_uri` flow by pasting callback URL or query |
+| `ui_listen` | `POST /auth/revoke/{id}` | `Host` + provenance + session | Clears the Stage 3 grant locally, sends RFC 7009 revocation, and redirects with the [observed outcome](#revocation-outcomes) (preserves Stage 1 endpoints & Stage 2 DCR registration) |
+
+### Request Provenance (CSRF)
+
+Every UI request other than `GET`/`HEAD`/`OPTIONS` must come from the UI's own pages. `Sec-Fetch-Site` decides whenever the browser sends it; `Origin` is only the fallback, because browsers legitimately send `Origin: null` on same-origin requests (for example under `Referrer-Policy: no-referrer`). A failing request gets `403`. UI form bodies are limited to `256 KiB` and must arrive within 10 s (`413` / `408`).
+
+| `Sec-Fetch-Site` | `Origin` | Verdict |
+|---|---|---|
+| `same-origin` | `public_base_url` origin, `null`, or absent | Accept |
+| `same-origin` | Any other origin | Reject (contradictory) |
+| Any other value | — | Reject |
+| Absent | `public_base_url` origin | Accept (clients without Fetch Metadata, e.g. `curl`) |
+| Absent | `null`, absent, or any other origin | Reject |
+
+Repeated or non-ASCII values of either header are rejected. The `Host` check runs first; it is what defeats DNS rebinding.
+
+### Revocation Outcomes
+
+`POST /auth/revoke/{id}` always deletes the grant from the broker and the vault. What the provider did is reported separately, and only the first row is presented as a success:
+
+| Redirect | `RemoteRevocation` | Meaning |
+|---|---|---|
+| `/?notice=revoked` | `Confirmed` | The provider acknowledged every revocation request |
+| `/?notice=cleared` | `NothingToRevoke` | No tokens were stored |
+| `/?notice=revoked-locally` | `NoEndpoint` | The provider advertises no revocation endpoint; tokens may stay valid there until they expire |
+| `/?notice=revoke-unconfirmed` | `Unconfirmed` | A request failed or was refused, or a refresh was in flight; treat the tokens as live and revoke the grant in the provider's own settings |
+
+### Audit Log
+
+Target `oauth_broker::audit`, written with the rest of the log (the journal under systemd):
+
+| Level | Event | Fields |
+|---|---|---|
+| `INFO` | `proxy request`, one per authenticated request | `client`, `method`, `path` (no query string), `status`, `elapsed_ms`, plus `route` and `credential` once the request is routed |
+| `INFO` | Operator logged in / logged out / started authorization / connected credential / revoked credential | `credential`; for a revocation also `remote` and `vault_persisted` |
+| `WARN` | Operator authentication failed (at most one line per second) | `via` (`login` or `bearer`) |
+| `WARN` | Displaced tokens not confirmed revoked at the provider | `credential`, `outcome` |
+
+Requests rejected before client authentication are logged at `DEBUG` only. Tokens, header values, and query strings are never logged.
 
 ## NixOS Module
 
@@ -205,6 +245,8 @@ Flake exports: `nixosModules.default` (sets `package` automatically), `nixosModu
 | `services.oauth-broker.encryptedCredentials` | `attrsOf path` | `{}` | Map of credential name → host path emitted as `LoadCredentialEncrypted=` |
 | `services.oauth-broker.openFirewall` | bool | `false` | Open only the `proxy_listen` TCP port (never `ui_listen`; prefer Tailnet/loopback binding with `false`) |
 | `services.oauth-broker.settings` | RFC 42 TOML | `{}` | Freeform TOML written to `/etc/oauth-broker/config.toml` (`storage.dir` defaults to `"${stateDir}/vault"`) |
+
+Logs, including the audit target, go to the journal: `journalctl -u oauth-broker`.
 
 Module safeguards:
 

@@ -7,12 +7,13 @@ It has zero protocol-specific coupling beyond HTTP and OAuth 2.1, so any HTTP AP
 
 ## Key Features
 
-- **OAuth 2.1 lifecycle**: RFC 9728/8414/OIDC interactive-only discovery with endpoint pinning, RFC 7591 Dynamic Client Registration (DCR), mandatory PKCE S256, strict RFC 9207 `iss` verification, and best-effort RFC 7009 revocation for explicit revocations, `invalid_grant`, cross-issuer switches, and stale-epoch orphans (same-issuer re-login drops superseded tokens without RFC 7009 to avoid RFC 7009 §2.1 grant-wide self-revocation on providers like Google).
+- **OAuth 2.1 lifecycle**: RFC 9728/8414/OIDC interactive-only discovery with endpoint pinning, RFC 7591 Dynamic Client Registration (DCR), mandatory PKCE S256, strict RFC 9207 `iss` verification, and RFC 7009 revocation whose outcome is reported rather than assumed (provider-confirmed, unconfirmed, or no revocation endpoint) for explicit revocations, `invalid_grant`, cross-issuer switches, and stale-epoch orphans (same-issuer re-login drops superseded tokens without RFC 7009 to avoid RFC 7009 §2.1 grant-wide self-revocation on providers like Google).
 - **Resilient token dispensing**: detached cancel-safe singleflight refresh with 45s watchdog recovery, post-watchdog same-epoch refresh recovery, and SIGTERM drain (also covering detached operator persistence/revocation), stale-while-revalidate, bounded 1× reactive `401` replay (`<= 64 KiB` bodies), overflow-safe expiry clamping (`1..=MAX_EXPIRY_SECS`), and N:1 credential sharing across routes.
-- **Scoped streaming reverse proxy**: authenticate-before-route Bearer verification, `CleanPath` traversal rejection (`400`; preserves trailing slashes while rejecting `//`, `.`, `..`, `%2e%2e`, `..;`, `\`, `%2f`, `%5c`, `%00`), per-client route allowlists, custom static header injection (`InjectAs`), `401`-free `Post` error enum (with upstream `401` mapped to `502` at runtime), `304` passthrough (`301/302/303/307/308 -> 502`), and semaphore-bounded HTTP/SSE streaming (`PermitBody`).
+- **Scoped streaming reverse proxy**: authenticate-before-route Bearer verification, `CleanPath` traversal rejection (`400`; preserves trailing slashes while rejecting `//`, `.`, `..`, `%2e%2e`, `..;`, `\`, `%2f`, `%5c`, `%00`), per-client route allowlists (a route withheld from a client yet reachable through one it holds is rejected at startup), custom static header injection (`InjectAs`), `401`-free `Post` error enum (with upstream `401` mapped to `502` at runtime), `304` passthrough (`301/302/303/307/308 -> 502`), semaphore-bounded HTTP/SSE streaming (`PermitBody`), and one audit-log line per authenticated request (`oauth_broker::audit`).
 - **Single AEAD vault**: all OAuth state encrypted at rest in `<storage.dir>/state.sealed` (`OBV1`, `XChaCha20-Poly1305`, `0700`/`0600` enforced on read and write, `O_NOFOLLOW`, exclusive `vault.lock`, `spawn_blocking` atomic rename, epoch-fenced `(epoch, txn)` writes with rollback on save error, fail-closed version check) with no inline secrets in `config.toml`.
-- **Zero-JS operator UI & JSON status**: fail-closed auth (`operator_token_file >= 32 bytes` or loopback-only unauthenticated mode), verify-first non-lockout rate limiting across `/login` and `/api/status`, vault-backed revocable session cookies (`POST /logout` bumps `session_epoch`), Host + Origin/Sec-Fetch-Site CSRF guards, subpath `public_base_url`, and manual-paste loopback callback support.
+- **Zero-JS operator UI & JSON status**: fail-closed auth (`operator_token_file >= 32 bytes` or loopback-only unauthenticated mode), constant-time token verification with no failure limiter for an anonymous peer to lock the operator out with, vault-backed revocable 12-hour session cookies (`POST /logout` bumps `session_epoch`), Host + Fetch Metadata CSRF guards (`Sec-Fetch-Site`, with `Origin` as the fallback), subpath `public_base_url`, and manual-paste loopback callback support.
 - **2-crate security firewall**: `#![forbid(unsafe_code)]`, secret opacity inside `broker-core`, `&SessionProof` capability enforcement, compile-time checked 16-cell `lease` / `view_state` tables, and a 9,937-state bounded exhaustive BFS state-space exploration over the production `Slot::step`.
+- **Stated boundaries**: what the broker assumes about browsers, upstreams, providers, and the network is written down as [Tier 3 axioms](docs/architecture.md#5-tier-3--external-axioms--explicit-non-goals) instead of left implicit. Where an assumption can be checked, it is (unenforceable route carve-outs fail `check`; a connection gets 30 s to deliver a request head); where it cannot, `serve` says so at startup (wildcard binds, subpath UI).
 
 ## Architecture Overview
 
@@ -33,7 +34,7 @@ API / Agent Clients                                    Operator Browser / CLI
 +----------------------------------------------------------------------------------+
 | broker-core (lib TCB: private secret/sealed/chain/lifecycle/pipeline/oauth/...)  |
 |   Dataplane                    |   Operator (&SessionProof required)             |
-|   - Req<Raw->Authed->Routed>   |   - AuthGate (verify-first 10/60s + epoch)      |
+|   - Req<Raw->Authed->Routed>   |   - AuthGate (constant-time check + epoch)      |
 |   - CleanPath & 401-free Post  |   - interactive discovery + confirm + DCR       |
 |   - Slot::step + PermitBody    |   - PKCE S256 callback / manual paste / revoke  |
 |   - rustls streaming forward   |   - secret-free StatusReport                    |
@@ -46,7 +47,8 @@ API / Agent Clients                                    Operator Browser / CLI
                                    Upstream APIs
 ```
 
-Neither listener exposes a `/token/*` endpoint; upstream credentials never leave `broker-core`.
+Neither listener exposes a `/token/*` endpoint, and no API returns an upstream credential: `broker-core` confines who *holds* them.
+It does not limit what an allowed client *does* with a route — the credential's own scope is the privilege boundary (see [what the broker assumes](docs/architecture.md#5-tier-3--external-axioms--explicit-non-goals)).
 
 ## Quick Start
 
@@ -56,6 +58,9 @@ Neither listener exposes a `/token/*` endpoint; upstream credentials never leave
 # Build release binary and run workspace tests (incl. compile_fail + BFS model check)
 nix build
 nix develop --command cargo test --workspace
+
+# Generate operator / client tokens from a CSPRNG (the broker can only check their length)
+openssl rand -base64 48 > /run/secrets/oauth-broker/operator.token
 
 # Offline schema/cross-field check (build-time safe; reads zero secret files)
 oauth-broker check --config /etc/oauth-broker/config.toml --offline
@@ -119,8 +124,8 @@ services.oauth-broker = {
 
 ## Documentation
 
-- [Architecture & 3-Tier Security Model](docs/architecture.md) — 4 core definitions, 2-crate firewall, Tier 1 compile-time proofs, Tier 2 bounded exhaustive BFS state-space exploration & runtime invariants, and Tier 3 external axioms.
-- [Configuration, Endpoints & NixOS Module](docs/configuration.md) — CLI reference, full `config.toml` schema, HTTP endpoints (`/api/status`, UI, proxy), and NixOS RFC 42 module options.
+- [Architecture & 3-Tier Security Model](docs/architecture.md) — 4 core definitions, 2-crate firewall, Tier 1 compile-time proofs, Tier 2 bounded exhaustive BFS state-space exploration & runtime invariants, and Tier 3 external axioms (what is assumed of browsers, upstreams, providers, and the network).
+- [Configuration, Endpoints & NixOS Module](docs/configuration.md) — CLI reference, full `config.toml` schema, HTTP endpoints (`/api/status`, UI, proxy), the request-provenance rule, revocation outcomes, the audit log, and NixOS RFC 42 module options.
 - [Multi-provider NixOS gateway example](examples/homelab-mcp-gateway.nix) — example deployment brokering Google Workspace, Slack, and Notion MCP servers inside an Incus LXC container over a Tailnet.
 
 ## License

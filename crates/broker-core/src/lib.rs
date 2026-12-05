@@ -30,6 +30,20 @@
 //!     let _ = op.revoke(id).await;
 //! }
 //! ```
+//!
+//! # Boundaries: Checked, Reported, or Declared
+//!
+//! The core does not claim more about the outside world than it has observed:
+//!
+//! - `Spec::validate` refuses route allow-lists that cannot be enforced inside one upstream.
+//! - `Operator::revoke` returns [`RemoteRevocation`] — what the provider confirmed, which is
+//!   a different fact from the grant being forgotten locally.
+//! - Sessions are bounded by [`SESSION_TTL_SECS`] when verified, not only when minted, and
+//!   [`UiPublicInfo`] tells the HTTP shell how its cookies have to be scoped.
+//! - Security-relevant events are emitted on the [`AUDIT_TARGET`] tracing target.
+//!
+//! What can be neither checked nor reported — how browsers, upstreams, providers and the
+//! network behave — is listed as Tier 3 axioms in `docs/architecture.md`.
 
 mod chain;
 mod lifecycle;
@@ -45,6 +59,7 @@ mod time;
 
 pub use crate::chain::EndpointsSummary;
 pub use crate::lifecycle::CredentialStateKind;
+pub use crate::oauth::RemoteRevocation;
 pub use crate::pipeline::{empty_body, full_body, ProxyBody};
 pub use crate::refined::{
     CleanPath, ClientName, CredentialId, IdentPred, OutboundUrl, OutboundUrlPred, PathError,
@@ -54,8 +69,9 @@ pub use crate::refined::{
 pub use crate::runtime::{
     open, parse_endpoints_fingerprint_hex, BeginOutcome, CredentialStatus, Dataplane, FlowBinding,
     LoginError, OpenError, Operator, OperatorError, SessionProof, ShutdownHandle, StatusReport,
-    UiPublicInfo,
+    UiPublicInfo, AUDIT_TARGET,
 };
+pub use crate::secret::SESSION_TTL_SECS;
 pub use crate::spec::{
     ClientRoutes, ClientSpec, ConfigError, CredentialSpec, EndpointMode, InjectAs, OAuthCommon,
     Parsed, Phase, RouteSpec, SecretPath, ServerSpec, Spec, StaticCredential, StorageSpec, UiSpec,

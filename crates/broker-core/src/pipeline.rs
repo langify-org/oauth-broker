@@ -248,6 +248,10 @@ impl<B> Req<Raw, B> {
 }
 
 impl<B> Req<Authed, B> {
+    /// Name of the authenticated client (for the audit trail; never the token).
+    pub(crate) fn client(&self) -> &str {
+        &self.state.0
+    }
     /// Parses `CleanPath` (400; H1), matches longest prefix (404), enforces ACL (403), strips `inject_header`.
     pub(crate) fn route<'r>(
         mut self,

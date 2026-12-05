@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -20,15 +20,15 @@ use crate::lifecycle::{
     CredentialStateKind, Effect, Event, HandshakeResult, LeaseEffect, PendingEntry, PendingError,
     PendingTable, RefreshHttpOutcome, RefreshJob, ReplayEffect, Slot, MAX_PENDING_GLOBAL,
 };
-use crate::oauth::{self, OAuthError};
+use crate::oauth::{self, OAuthError, RemoteRevocation};
 use crate::outbound::{OutboundClient, OutboundError, UpstreamAuthRef};
 use crate::pipeline::{
     finalize_upstream_response, Armed, ClientAcl, Post, ProxyBody, Req, RouteEntry,
 };
 use crate::refined::{CleanPath, CredentialId, PublicBaseUrl, RoutePrefix};
 use crate::secret::{
-    hex_decode_32, hmac_sha256, random_bytes, random_urlsafe, Access, AuthGate, AuthGateError,
-    Client, ExposeWitness, KeyedVerifier, Secret, SecretError, Static,
+    hex_decode_32, hmac_sha256, random_bytes, random_urlsafe, Access, AuthGate, Client,
+    ExposeWitness, KeyedVerifier, Secret, SecretError, Static,
 };
 use crate::spec::{
     ConfigError, CredentialSpec, EndpointMode, InjectAs, Loaded, LoadedSecret, OAuthCommon, Parsed,
@@ -38,6 +38,11 @@ use crate::time::{format_unix_rfc3339, unix_now};
 
 const REPLAY_MAX_BYTES: u64 = 65_536;
 const WATCH_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// `tracing` target of the audit trail: one `INFO` event per authenticated proxy request
+/// and per operator action. Events carry names, paths and outcomes — never tokens, header
+/// values, query strings or bodies. Silence with `RUST_LOG=info,oauth_broker::audit=off`.
+pub const AUDIT_TARGET: &str = "oauth_broker::audit";
 
 pub fn parse_endpoints_fingerprint_hex(hex: &str) -> Option<[u8; 32]> {
     hex_decode_32(hex).ok()
@@ -84,16 +89,6 @@ pub enum LoginError {
     UnauthenticatedMode,
     #[error("invalid operator token")]
     InvalidToken,
-    #[error("too many failed authentication attempts")]
-    RateLimited,
-}
-impl From<AuthGateError> for LoginError {
-    fn from(e: AuthGateError) -> Self {
-        match e {
-            AuthGateError::InvalidToken => Self::InvalidToken,
-            AuthGateError::RateLimited => Self::RateLimited,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -153,6 +148,9 @@ pub struct UiPublicInfo {
     pub is_unauthenticated: bool,
     pub flow_cookie_name: &'static str,
     pub session_cookie_name: &'static str,
+    /// `Path` attribute of both cookies: `/`, or the `public_base_url` subpath so that other
+    /// applications sharing the origin do not receive them (see `ui_cookie_scope`).
+    pub cookie_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -326,9 +324,17 @@ impl RefreshSink {
                 issuer: job.issuer,
                 outcome,
             };
-            let _ = interpret_effects(&slot, &vault, &out, slot.step(ev), true).await;
+            // Outcomes (incl. unconfirmed revocations) are logged by the interpreter itself.
+            let _report = interpret_effects(&slot, &vault, &out, slot.step(ev), true).await;
         });
     }
+}
+
+/// Everything the effect interpreter observed, so callers report facts rather than intent.
+struct EffectReport {
+    handshake: Option<HandshakeResult>,
+    vault_error: Option<String>,
+    revocation: RemoteRevocation,
 }
 
 async fn interpret_effects(
@@ -337,7 +343,7 @@ async fn interpret_effects(
     out: &OutboundClient,
     effects: Vec<Effect>,
     feed_persisted: bool,
-) -> (Option<HandshakeResult>, Option<String>) {
+) -> EffectReport {
     let (mut revokes, mut persists, mut hs, mut verr) =
         (Displaced::default(), Vec::new(), None, None);
     for eff in effects {
@@ -366,10 +372,23 @@ async fn interpret_effects(
             }
         }
     }
-    if !revokes.0.is_empty() {
-        oauth::revoke_displaced(out, revokes, slot.static_cid(), slot.secret()).await;
+    let revocation = oauth::revoke_displaced(out, revokes, slot.static_cid(), slot.secret()).await;
+    if matches!(
+        revocation,
+        RemoteRevocation::NoEndpoint | RemoteRevocation::Unconfirmed
+    ) {
+        tracing::warn!(
+            target: AUDIT_TARGET,
+            credential = %slot.id,
+            outcome = ?revocation,
+            "displaced tokens were forgotten locally but NOT confirmed revoked at the provider"
+        );
     }
-    (hs, verr)
+    EffectReport {
+        handshake: hs,
+        vault_error: verr,
+        revocation,
+    }
 }
 
 // =============================================================================
@@ -421,18 +440,48 @@ impl Dataplane {
         let Ok(permit) = Arc::clone(&self.0.concurrency).try_acquire_owned() else {
             return Post::Busy.into_response();
         };
-        let auth = Req::from_http(req).authenticate(&self.0.verifier);
-        let routed = match auth.and_then(|a| a.route(&self.0.routes, &self.0.acl)) {
-            Ok(r) => r,
-            Err(pre) => return pre.into_response(),
-        };
-        let armed = match routed.arm() {
+        let started = Instant::now();
+        let (method, path) = (req.method().clone(), req.uri().path().to_owned());
+        let authed = match Req::from_http(req).authenticate(&self.0.verifier) {
             Ok(a) => a,
-            Err(post) => return post.into_response(),
+            Err(pre) => {
+                let resp = pre.into_response();
+                // DEBUG only: unauthenticated peers must not be able to flood the audit trail.
+                tracing::debug!(
+                    target: AUDIT_TARGET,
+                    %method,
+                    path,
+                    status = resp.status().as_u16(),
+                    "proxy request rejected before authentication"
+                );
+                return resp;
+            }
         };
-        self.forward_armed(armed, permit)
-            .await
-            .unwrap_or_else(Post::into_response)
+        let client = authed.client().to_owned();
+        let (route, resp) = match authed.route(&self.0.routes, &self.0.acl) {
+            Err(pre) => (None, pre.into_response()),
+            Ok(routed) => match routed.arm() {
+                Err(post) => (None, post.into_response()),
+                Ok(armed) => {
+                    let route = armed.route;
+                    let resp = self.forward_armed(armed, permit).await;
+                    (Some(route), resp.unwrap_or_else(Post::into_response))
+                }
+            },
+        };
+        // `status` and `elapsed_ms` describe the response head; a streamed body may outlive them.
+        tracing::info!(
+            target: AUDIT_TARGET,
+            client,
+            %method,
+            path,
+            route = route.map(|r| tracing::field::display(&r.prefix)),
+            credential = route.map(|r| tracing::field::display(&r.credential)),
+            status = resp.status().as_u16(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "proxy request"
+        );
+        resp
     }
     async fn send(
         &self,
@@ -596,6 +645,7 @@ pub struct Operator(Arc<OperatorInner>);
 struct OperatorInner {
     ui_info: UiPublicInfo,
     auth_gate: AuthGate,
+    last_auth_failure_log: AtomicU64,
     flow_key: Zeroizing<[u8; 32]>,
     pending: Mutex<BTreeMap<CredentialId, PendingTable>>,
     static_routes: BTreeMap<CredentialId, Vec<RoutePrefix>>,
@@ -615,8 +665,21 @@ impl Operator {
         if self.0.auth_gate.is_unauthenticated() {
             return Err(LoginError::UnauthenticatedMode);
         }
-        self.0.auth_gate.verify_operator(token, Instant::now())?;
+        self.verify_operator(token, "login")?;
+        tracing::info!(target: AUDIT_TARGET, "operator logged in");
         Ok((self.0.auth_gate.mint_session(unix_now()), SessionProof(())))
+    }
+    fn verify_operator(&self, candidate: &str, via: &'static str) -> Result<(), LoginError> {
+        if self.0.auth_gate.verify_operator(candidate) {
+            return Ok(());
+        }
+        // At most one line per second: leaves evidence of guessing without letting an
+        // anonymous peer flood the log.
+        let now = unix_now();
+        if self.0.last_auth_failure_log.swap(now, Ordering::AcqRel) != now {
+            tracing::warn!(target: AUDIT_TARGET, via, "operator authentication failed");
+        }
+        Err(LoginError::InvalidToken)
     }
     pub fn check_session(&self, cookie: &str) -> Option<SessionProof> {
         self.0
@@ -625,7 +688,7 @@ impl Operator {
             .then_some(SessionProof(()))
     }
     pub fn check_operator_bearer(&self, bearer: &str) -> Result<SessionProof, LoginError> {
-        self.0.auth_gate.verify_operator(bearer, Instant::now())?;
+        self.verify_operator(bearer, "bearer")?;
         Ok(SessionProof(()))
     }
     pub fn unauthenticated_proof(&self) -> Option<SessionProof> {
@@ -647,7 +710,7 @@ impl Operator {
         slot: &Arc<SlotHandle>,
         effects: Vec<Effect>,
         feed_persisted: bool,
-    ) -> Result<(Option<HandshakeResult>, Option<String>), OperatorError> {
+    ) -> Result<EffectReport, OperatorError> {
         let in_flight = self.0.tracker.track();
         let (slot, vault, out) = (
             Arc::clone(slot),
@@ -668,6 +731,7 @@ impl Operator {
             let _guard = in_flight;
             let new_ep = inner.vault.bump_and_save_session_epoch().await?;
             inner.auth_gate.set_session_epoch(new_ep);
+            tracing::info!(target: AUDIT_TARGET, "operator logged out; all sessions revoked");
             Ok::<(), crate::sealed::SealedError>(())
         })
         .await
@@ -790,7 +854,7 @@ impl Operator {
         // Persist initial Stage 1/2 ONLY when no live grant exists (Chain refuses Granted — H3).
         if !has_grant {
             let effs = slot.step(Event::InstallInitialStage12(Arc::clone(&issuer)));
-            if let (_, Some(e)) = self.run_effects(&slot, effs, false).await? {
+            if let Some(e) = self.run_effects(&slot, effs, false).await?.vault_error {
                 return Err(OperatorError::Vault(e));
             }
         }
@@ -829,6 +893,7 @@ impl Operator {
             };
             map.entry(id.clone()).or_default().insert(entry, now);
         }
+        tracing::info!(target: AUDIT_TARGET, credential = %id, "operator started authorization");
         Ok(BeginOutcome::Redirect {
             authorize_url,
             manual_paste_redirect_uri: slot.manual_paste.then(|| slot.redir.clone()),
@@ -877,8 +942,12 @@ impl Operator {
             tokens,
         };
         let effs = slot.step(ev);
-        match self.run_effects(&slot, effs, true).await? {
-            (Some(HandshakeResult::Committed), _) => Ok(()),
+        let report = self.run_effects(&slot, effs, true).await?;
+        match (report.handshake, report.vault_error) {
+            (Some(HandshakeResult::Committed), _) => {
+                tracing::info!(target: AUDIT_TARGET, credential = %id, "operator connected credential");
+                Ok(())
+            }
             (Some(HandshakeResult::StaleFlow), _) | (None, None) => Err(OperatorError::StaleFlow),
             (_, Some(e)) => Err(OperatorError::Vault(e)),
             _ => Err(OperatorError::Vault("vault commit failed".into())),
@@ -895,12 +964,40 @@ impl Operator {
         self.complete(proof, id, flow, &cb.code, &cb.state, cb.iss.as_deref())
             .await
     }
-    pub async fn revoke(&self, _: &SessionProof, id: &CredentialId) -> Result<(), OperatorError> {
+    /// Clears the local grant and reports what the provider confirmed.
+    ///
+    /// `Ok(_)` means the grant is gone from the broker and from the vault. Whether the
+    /// tokens are also dead at the provider is a separate fact, carried by the returned
+    /// [`RemoteRevocation`] — callers must not say "revoked" on anything but `Confirmed`.
+    pub async fn revoke(
+        &self,
+        _: &SessionProof,
+        id: &CredentialId,
+    ) -> Result<RemoteRevocation, OperatorError> {
         let slot = Arc::clone(self.oauth_slot(id)?);
-        let effs = slot.step(Event::Revoke);
-        match self.run_effects(&slot, effs, false).await? {
-            (_, Some(e)) => Err(OperatorError::Vault(e)),
-            _ => Ok(()),
+        // A refresh in flight owns the refresh token and is revoked only when its request
+        // returns, which this call cannot observe: such a revoke is never `Confirmed`.
+        let (refresh_in_flight, effs) = {
+            let mut s = slot.lock();
+            let in_flight = s.is_refresh_in_flight();
+            (in_flight, s.step(Instant::now(), unix_now(), Event::Revoke))
+        };
+        let report = self.run_effects(&slot, effs, false).await?;
+        let remote = if refresh_in_flight {
+            report.revocation.max(RemoteRevocation::Unconfirmed)
+        } else {
+            report.revocation
+        };
+        tracing::info!(
+            target: AUDIT_TARGET,
+            credential = %id,
+            ?remote,
+            vault_persisted = report.vault_error.is_none(),
+            "operator revoked credential"
+        );
+        match report.vault_error {
+            Some(e) => Err(OperatorError::Vault(e)),
+            None => Ok(remote),
         }
     }
 }
@@ -910,6 +1007,26 @@ impl Operator {
 // =============================================================================
 
 type CredRoutes = BTreeMap<CredentialId, Vec<RoutePrefix>>;
+
+/// Cookie names and `Path` attribute for the operator UI: `(flow, session, path)`.
+///
+/// Browsers scope cookies by host — never by port — and same-origin applications can always
+/// act for one another, so the UI needs a hostname of its own (Tier 3 axiom). When it is
+/// mounted under a subpath anyway, `Path=<subpath>` at least keeps the cookies out of
+/// requests to sibling applications, at the price of `__Secure-` instead of `__Host-`
+/// (which mandates `Path=/`). Subpaths that are not plain cookie-safe text fall back to `/`.
+fn ui_cookie_scope(is_https: bool, base_path: &str) -> (&'static str, &'static str, String) {
+    let scoped = !base_path.is_empty()
+        && base_path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~'));
+    let path = if scoped { base_path } else { "/" }.to_owned();
+    match (is_https, scoped) {
+        (true, false) => ("__Host-broker_flow", "__Host-broker_session", path),
+        (true, true) => ("__Secure-broker_flow", "__Secure-broker_session", path),
+        (false, _) => ("broker_flow", "broker_session", path),
+    }
+}
 
 fn build_routes(loaded: &Spec<Loaded>) -> Result<(Vec<RouteEntry>, CredRoutes), ConfigError> {
     let (mut by_cred, mut routes) = (CredRoutes::new(), Vec::with_capacity(loaded.routes.len()));
@@ -1048,21 +1165,16 @@ pub fn open(
         slots.insert(id, Arc::new(handle));
     }
     let is_https = loaded.ui.public_base_url.is_https();
+    let (flow_cookie_name, session_cookie_name, cookie_path) =
+        ui_cookie_scope(is_https, loaded.ui.public_base_url.base_path());
     let ui_info = UiPublicInfo {
         title: loaded.ui.title,
         public_base_url: loaded.ui.public_base_url,
         is_https,
         is_unauthenticated: loaded.ui.allow_unauthenticated,
-        flow_cookie_name: if is_https {
-            "__Host-broker_flow"
-        } else {
-            "broker_flow"
-        },
-        session_cookie_name: if is_https {
-            "__Host-broker_session"
-        } else {
-            "broker_session"
-        },
+        flow_cookie_name,
+        session_cookie_name,
+        cookie_path,
     };
     let tracker = Arc::new(RefreshTracker {
         in_flight: AtomicUsize::new(0),
@@ -1090,6 +1202,7 @@ pub fn open(
     let op = Operator(Arc::new(OperatorInner {
         ui_info,
         auth_gate,
+        last_auth_failure_log: AtomicU64::new(0),
         flow_key: Zeroizing::new(random_bytes::<32>()?),
         pending: Mutex::new(BTreeMap::new()),
         static_routes,

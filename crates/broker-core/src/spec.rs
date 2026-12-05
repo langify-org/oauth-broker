@@ -656,6 +656,53 @@ impl Spec<Parsed> {
                 )?;
             }
         }
+        self.reject_unenforceable_carve_outs()
+    }
+
+    /// A route allow-list is an access boundary only between *authorities* — a credential,
+    /// or an upstream origin. Inside one authority it is not: the upstream decides which
+    /// spellings of a path name the same resource (case, `;params`, encodings), and a
+    /// client is free to send any header a route would add. So if a client may use route
+    /// `P` but not route `Q`, and everything `Q` forwards is also forwardable through `P`
+    /// (same credential, same origin, `Q`'s upstream path under `P`'s, and no header pinned
+    /// by `P` that `Q` lacks), then withholding `Q` protects nothing. Such a configuration
+    /// states a boundary the broker cannot keep, so it is refused rather than half-kept.
+    fn reject_unenforceable_carve_outs(&self) -> Result<(), ConfigError> {
+        let base = |r: &RouteSpec| CleanPath::parse(r.upstream.as_url().path()).ok();
+        let subsumes = |p: &RouteSpec, q: &RouteSpec| {
+            let (Some(bp), Some(bq)) = (base(p), base(q)) else {
+                return false;
+            };
+            let pinned_by_q = |k: &str, v: &str| {
+                q.extra_headers
+                    .iter()
+                    .any(|(qk, qv)| qk.eq_ignore_ascii_case(k) && qv == v)
+            };
+            p.credential == q.credential
+                && p.upstream.origin() == q.upstream.origin()
+                && bq.segments().starts_with(bp.segments())
+                && p.extra_headers.iter().all(|(k, v)| pinned_by_q(k, v))
+        };
+        for (name, client) in &self.clients {
+            let ClientRoutes::Only(allowed) = &client.routes else {
+                continue;
+            };
+            let granted = || {
+                allowed
+                    .iter()
+                    .filter_map(|p| Some((p, self.routes.get(p)?)))
+            };
+            for (q_prefix, q) in self.routes.iter().filter(|(q, _)| !allowed.contains(q)) {
+                if let Some((p_prefix, _)) = granted().find(|(_, p)| subsumes(p, q)) {
+                    return Err(ConfigError::Invalid(format!(
+                        "clients.{name}: route '{q_prefix}' is withheld, but route '{p_prefix}' \
+                         already reaches the same upstream paths with the same credential; a path \
+                         prefix is not an access boundary within one upstream. Grant \
+                         '{q_prefix}' as well, or give it a separate credential"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1073,6 +1120,128 @@ upstream = "https://api.example.com/v1"
         s.routes.get_mut(&p).unwrap().upstream =
             OutboundUrl::from_str("https://static.example.com/api?tenant=1").unwrap();
         assert!(s.validate(None).is_err());
+    }
+
+    /// `claude` holds `/static` (-> `https://static.example.com/api`, credential `static-api`).
+    /// Adds a route the client is *not* granted and reports whether the config is accepted.
+    fn withheld_route_accepted(credential: &str, upstream: &str, headers: &[(&str, &str)]) -> bool {
+        let mut s = sample();
+        s.routes.insert(
+            RoutePrefix::from_str("/static/admin").unwrap(),
+            RouteSpec {
+                credential: CredentialId::from_str(credential).unwrap(),
+                upstream: OutboundUrl::from_str(upstream).unwrap(),
+                extra_headers: headers
+                    .iter()
+                    .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
+            },
+        );
+        s.validate(None).is_ok()
+    }
+
+    #[test]
+    fn path_prefix_is_not_an_access_boundary_within_one_upstream() {
+        let pinned = [("x-forwarded-service", "static-api")];
+
+        // Unenforceable: the withheld route forwards nothing `/static` cannot already forward
+        // (`/static/Admin`, `/static/admin;v=1`, ... are the upstream's to interpret).
+        for upstream in [
+            "https://static.example.com/api/admin",
+            "https://static.example.com/api",
+        ] {
+            assert!(!withheld_route_accepted("static-api", upstream, &pinned));
+            let more = [pinned[0], ("X-Mode", "admin")];
+            assert!(!withheld_route_accepted("static-api", upstream, &more));
+        }
+        let err = {
+            let mut s = sample();
+            s.routes.insert(
+                RoutePrefix::from_str("/static/admin").unwrap(),
+                RouteSpec {
+                    credential: CredentialId::from_str("static-api").unwrap(),
+                    upstream: OutboundUrl::from_str("https://static.example.com/api/admin")
+                        .unwrap(),
+                    extra_headers: BTreeMap::from([(
+                        "X-Forwarded-Service".to_owned(),
+                        "static-api".to_owned(),
+                    )]),
+                },
+            );
+            s.validate(None).unwrap_err().to_string()
+        };
+        assert!(
+            err.contains("clients.claude") && err.contains("'/static/admin'"),
+            "{err}"
+        );
+
+        // Enforceable: a different authority, a disjoint upstream path, or a header that
+        // only the granted route pins (the upstream may key on it).
+        assert!(withheld_route_accepted(
+            "google-personal",
+            "https://static.example.com/api/admin",
+            &pinned
+        ));
+        assert!(withheld_route_accepted(
+            "static-api",
+            "https://other.example.com/api/admin",
+            &pinned
+        ));
+        assert!(withheld_route_accepted(
+            "static-api",
+            "https://static.example.com/admin",
+            &pinned
+        ));
+        assert!(withheld_route_accepted(
+            "static-api",
+            "https://static.example.com/apiary",
+            &pinned
+        ));
+        assert!(withheld_route_accepted(
+            "static-api",
+            "https://static.example.com/api/admin",
+            &[]
+        ));
+        assert!(withheld_route_accepted(
+            "static-api",
+            "https://static.example.com/api/admin",
+            &[("X-Forwarded-Service", "other")]
+        ));
+
+        // Granting the nested route too, or holding the wildcard, is not a carve-out.
+        let nested = RoutePrefix::from_str("/static/admin").unwrap();
+        let mut s = sample();
+        s.routes.insert(
+            nested.clone(),
+            RouteSpec {
+                credential: CredentialId::from_str("static-api").unwrap(),
+                upstream: OutboundUrl::from_str("https://static.example.com/api/admin").unwrap(),
+                extra_headers: BTreeMap::new(),
+            },
+        );
+        s.routes
+            .get_mut(&RoutePrefix::from_str("/static").unwrap())
+            .unwrap()
+            .extra_headers
+            .clear();
+        assert!(s.validate(None).is_err());
+        for client in s.clients.values_mut() {
+            if let ClientRoutes::Only(allowed) = &mut client.routes {
+                allowed.insert(nested.clone());
+            }
+        }
+        s.validate(None).unwrap();
+        let mut s = sample();
+        s.clients.retain(|name, _| name.as_str() == "admin");
+        s.routes.insert(
+            nested,
+            RouteSpec {
+                credential: CredentialId::from_str("static-api").unwrap(),
+                upstream: OutboundUrl::from_str("https://static.example.com/api/admin").unwrap(),
+                extra_headers: BTreeMap::new(),
+            },
+        );
+        s.validate(None).unwrap();
     }
 
     #[test]

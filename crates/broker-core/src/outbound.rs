@@ -38,6 +38,17 @@ pub(crate) enum OutboundError {
     InvalidAuthHeader,
 }
 
+/// Outcome of ONE RFC 7009 request, as observed on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RevokeAttempt {
+    /// The revocation endpoint answered 2xx.
+    Acknowledged,
+    /// The issuer publishes no revocation endpoint; nothing was sent.
+    NoEndpoint,
+    /// The request could not be built, failed in transit, or was answered non-2xx.
+    Failed,
+}
+
 pub(crate) enum UpstreamAuthRef<'a> {
     Bearer(&'a Secret<Access>),
     Static {
@@ -134,15 +145,18 @@ impl OutboundClient {
         let st = resp.status();
         Ok((st, read_bounded(resp, MAX_OAUTH_BODY_BYTES).await?))
     }
-    /// Best-effort RFC 7009 revocation taking `&RevokeItem` directly (never raw `&str`).
-    pub(crate) async fn post_revoke_best_effort(
+    /// Single-shot RFC 7009 revocation taking `&RevokeItem` directly (never raw `&str`).
+    ///
+    /// Never retried, but never silent either: the caller learns whether the provider
+    /// acknowledged the request, so nothing downstream can claim more than was observed.
+    pub(crate) async fn post_revoke(
         &self,
         item: &RevokeItem,
         cid: &str,
         sec: Option<&Secret<Client>>,
-    ) {
+    ) -> RevokeAttempt {
         let Some(url) = item.issuer.endpoints.revocation_endpoint.as_ref() else {
-            return;
+            return RevokeAttempt::NoEndpoint;
         };
         let w = ExposeWitness::for_wire();
         let (tok, hint) = match &item.token {
@@ -156,14 +170,18 @@ impl OutboundClient {
         let Ok(req) = self.build_form_post(url, &fields, sec.map(|s| (cid, s)), REVOKE_TIMEOUT)
         else {
             tracing::warn!("skipping RFC 7009 revoke: invalid client_secret");
-            return;
+            return RevokeAttempt::Failed;
         };
         match req.send().await {
-            Ok(r) if !r.status().is_success() => {
-                tracing::warn!(status = %r.status(), hint, "RFC 7009 revoke non-success")
+            Ok(r) if r.status().is_success() => RevokeAttempt::Acknowledged,
+            Ok(r) => {
+                tracing::warn!(status = %r.status(), hint, "RFC 7009 revoke non-success");
+                RevokeAttempt::Failed
             }
-            Err(e) => tracing::warn!(error = %e, hint, "RFC 7009 revoke failed"),
-            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, hint, "RFC 7009 revoke failed");
+                RevokeAttempt::Failed
+            }
         }
     }
     /// Sends proxy request with bounded response-header timeout; body stream stays unbounded (SSE).
