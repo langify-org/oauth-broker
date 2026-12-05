@@ -62,8 +62,8 @@ oauth-broker serve             # proxy_listen と ui_listen を起動
 |---|---|---|---|
 | `public_base_url` | `PublicBaseUrl` | *(必須)* | `https://` またはループバック IP の `http://`（`http://localhost`・クエリ・フラグメント不可）。サブパス（例: `https://auth.example.com/broker`）指定時は UI をその配下にマウントし、`/healthz` はルート・サブパス双方で応答 |
 | `title` | 文字列 | `"OAuth Broker"` | 空白のみ不可 |
-| `operator_token_file` | `SecretPath` | — | `allow_unauthenticated = true` と排他（`32` バイト以上） |
-| `allow_unauthenticated` | 真偽値 | `false` | `operator_token_file` と排他（`server.ui_listen` がループバック時のみ許可） |
+| `operator_token_file` | `SecretPath` | — | `allow_unauthenticated = true` と排他（`32` バイト以上。ファイル更新後の再起動で全既存セッション Cookie を自動失効） |
+| `allow_unauthenticated` | 真偽値 | `false` | `operator_token_file` と排他（`server.ui_listen` がループバック **かつ** `ui.public_base_url` がループバック HTTP `http://127.0.0.1...` / `http://[::1]...` の場合のみ許可） |
 
 ### `[clients.<name>]`
 
@@ -117,7 +117,7 @@ PKCE `S256` は常に必須で設定項目はありません。
 | `upstream` | `OutboundUrl` | *(必須)* | 転送先ベース URL（`CleanPath` 検証済み・クエリ文字列不可。末尾スラッシュとリクエスト側クエリ文字列を保持してプレフィックス置換） |
 | `extra_headers` | テーブル | `{}` | 静的・非シークレットヘッダー（`Host`・`Authorization`・`Cookie`・`Content-Length`・hop-by-hop、および対象認証情報の `InjectAs.header` と重複する名前は禁止） |
 
-`<prefix>` は `/` 始まり・末尾 `/` 不可（`"/"` 除く）・`CleanPath` 適合（`//`・`.`・`..`・`%2e%2e`・`..;`・`\`・`%2f`・`%5c`・`%00`・`?`・`#`・空白・制御文字を拒否）とし、予約済み `/healthz`（および配下）とは重複できません。
+`<prefix>` は `/` 始まり・末尾 `/` 不可（`"/"` 除く）・`CleanPath` 適合（RFC 3986 非予約文字の `%xx` を正規化し、`//`・`.`・`..`・`%2e%2e`・`..;`・`\`・`%2f`・`%5c`・`%00`・`?`・`#`・空白・制御文字を拒否）とし、予約済み `/healthz`（および配下）とは重複できません。非ドットのマトリクスパラメータ（例: `;v=1`）はそのまま保持されるため、上流がパスセグメントのマトリクスパラメータを除去する環境では入れ子ルートプレフィックスのみに ACL 隔離を依存させないでください。
 
 ### 完全な `config.toml` 例
 
@@ -183,7 +183,7 @@ upstream = "https://api.example.com/v1"
 | `ui_listen` | `GET /healthz` | なし | `200 OK` JSON `{"status":"ok"}` |
 | `ui_listen` | `GET /api/status` | `Host` +（セッション Cookie、先照合 `AuthGate` 経由の運用者 Bearer、または無認証ループバック） | `200 OK` シークレット抜き JSON（制限超過時 `429` + `Retry-After: 60`、`credentials[]`: `id`・`kind`・`routes`・`state`・`expires_at`・`has_refresh_token`・`has_dcr_registration`・`pinned_endpoints`・`last_error`・`backoff_active`・`manual_paste`） |
 | `ui_listen` | `GET /login`, `POST /login` | `Host`（`POST` は `Origin`/`Sec-Fetch-Site` 必須） | 運用者ログイン（失敗ウィンドウ判定より先に定数時間照合 + 60 秒 10 回失敗で制限）、30 日有効の失効可能セッション Cookie（HTTPS 時は `__Host-broker_session`、ループバック HTTP 時は `broker_session`）を発行 |
-| `ui_listen` | `POST /logout` | `Host` + `Origin`/`Sec-Fetch-Site` | Vault の `session_epoch` を更新・永続化して**すべての**既存セッションを即時失効し、ブラウザ Cookie を破棄（`Max-Age=0`） |
+| `ui_listen` | `POST /logout` | `Host` + `Origin`/`Sec-Fetch-Site` | 加算した `session_epoch` を先に Vault へ原子的に永続化してからメモリ上の `AuthGate` を更新（**すべての**既存セッションを永続的に失効）し、Vault エラー時でもブラウザ Cookie を必ず破棄（`Max-Age=0`） |
 | `ui_listen` | `GET /` | `Host` + ブラウザセッション | ゼロ JS の HTML ダッシュボード |
 | `ui_listen` | `POST /auth/start/{id}` | `Host` + `Origin`/`Sec-Fetch-Site` + セッション | 対話ディスカバリ・確認画面（初回／変更時）・DCR・フロー Cookie（HTTPS 時は `__Host-broker_flow`、ループバック HTTP 時は `broker_flow`、15 分 TTL・再利用時延長）発行とリダイレクト（または手動ペースト画面） |
 | `ui_listen` | `GET /auth/callback/{id}` | `Host` + セッション + フロー Cookie | OAuth 2.1 コールバック（PKCE S256・厳格 RFC 9207 `iss`・Vault 永続化） |
@@ -209,7 +209,7 @@ Flake 出力: `nixosModules.default`（`package` を自動設定）、`nixosModu
 モジュールの保護機能：
 
 - **ビルド時検証**: `/etc/oauth-broker/config.toml` 生成時に `oauth-broker check --config ... --offline` を実行します。
-- **評価時アサーション**: `credentials`・`encryptedCredentials`・`stateDir`・`storage.dir`・全 `*_file` への `/nix/store/` 指定や Nix パスリテラル、および `storage.dir` 内への `storage.key_file` 配置を拒否します。
+- **評価時アサーション**: `credentials`・`encryptedCredentials`・`stateDir`・`storage.dir`・全 `*_file` への `/nix/store/` 指定や Nix パスリテラル、`storage.dir` 内への `storage.key_file` 配置、および `ui.allow_unauthenticated = true` 時の非ループバック HTTP `ui.public_base_url`（`http://127.0.0.1`・`http://[::1]` 以外）を拒否します。
 - **ディレクトリ起動順序と名前空間安全性**: `/var/lib/*` 配下の state/vault は `StateDirectory=`（`0700`）で管理し、`/var/lib` 外の `stateDir`/`storage.dir` では `systemd-tmpfiles-setup.service` への `after`/`wants` と `ReadWritePaths = [ "-${storage.dir}" ]` を設定して初回切替時の `226/NAMESPACE` を防ぎます。
 - **systemd ハードニング**: 中核ハードニングは `lib.mkDefault` なしで常時適用（`MemorySwapMax = 0`、`LimitCORE = 0`、`UMask = "0077"`、`NoNewPrivileges = true`、`CapabilityBoundingSet = ""`、`AmbientCapabilities = ""`、`SystemCallArchitectures = "native"`）し、コンテナ環境向けサンドボックス（`ProtectProc = "invisible"`、`ProcSubset = "pid"`、`ProtectSystem = "strict"`、`ProtectHome = true`、`MemoryDenyWriteExecute = true`、`RestrictAddressFamilies`、システムコール制限）は非特権 Incus LXC でも上書きできるよう `lib.mkDefault` で提供しています。
 

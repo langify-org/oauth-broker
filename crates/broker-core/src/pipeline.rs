@@ -573,4 +573,74 @@ mod tests {
         assert!(body.frame().await.is_none());
         assert_eq!(sem.available_permits(), 1);
     }
+
+    #[test]
+    fn clean_path_unreserved_normalization_closes_nested_route_acl_bypass() {
+        let tok_user = "user-client-token-0123456789abcdef012345";
+        let tok_admin = "admin-client-token-0123456789abcdef01234";
+        let verifier = KeyedVerifier::new([
+            ("user".into(), tok_user.as_bytes()),
+            ("admin".into(), tok_admin.as_bytes()),
+        ])
+        .unwrap();
+        // Longest-prefix sorted order (same as runtime::build_routes).
+        let routes = vec![
+            RouteEntry {
+                prefix: RoutePrefix::from_str("/api/admin").unwrap(),
+                credential: CredentialId::from_str("cred").unwrap(),
+                upstream: OutboundUrl::from_str("https://up.example.com/admin").unwrap(),
+                upstream_base_path: CleanPath::parse("/admin").unwrap(),
+                inject_header: header::AUTHORIZATION,
+                extra_headers: vec![],
+            },
+            RouteEntry {
+                prefix: RoutePrefix::from_str("/api").unwrap(),
+                credential: CredentialId::from_str("cred").unwrap(),
+                upstream: OutboundUrl::from_str("https://up.example.com/api").unwrap(),
+                upstream_base_path: CleanPath::parse("/api").unwrap(),
+                inject_header: header::AUTHORIZATION,
+                extra_headers: vec![],
+            },
+        ];
+        let acl = ClientAcl::new(BTreeMap::from([
+            (
+                "user".into(),
+                ClientRoutes::Only(std::collections::BTreeSet::from([RoutePrefix::from_str(
+                    "/api",
+                )
+                .unwrap()])),
+            ),
+            ("admin".into(), ClientRoutes::All),
+        ]));
+
+        // M2: `/api/%61dmin/x` canonicalizes to `/api/admin/x`, matches `/api/admin`, and is 403 for `user`!
+        let r_user = Request::builder()
+            .header(header::AUTHORIZATION, format!("Bearer {tok_user}"))
+            .uri("/api/%61dmin/x")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            Req::from_http(r_user)
+                .authenticate(&verifier)
+                .unwrap()
+                .route(&routes, &acl)
+                .err(),
+            Some(Pre::Forbidden)
+        );
+
+        // Authorized `admin` reaches the canonical `/admin/x` target.
+        let r_admin = Request::builder()
+            .header(header::AUTHORIZATION, format!("Bearer {tok_admin}"))
+            .uri("/api/%61dmin/x")
+            .body(())
+            .unwrap();
+        let armed = Req::from_http(r_admin)
+            .authenticate(&verifier)
+            .unwrap()
+            .route(&routes, &acl)
+            .unwrap()
+            .arm()
+            .unwrap();
+        assert_eq!(armed.target.as_str(), "https://up.example.com/admin/x");
+    }
 }

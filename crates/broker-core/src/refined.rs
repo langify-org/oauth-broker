@@ -236,6 +236,43 @@ impl PublicBaseUrl {
     }
 }
 
+fn is_rfc3986_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Canonicalizes percent-encoded RFC 3986 unreserved characters (`A-Za-z0-9-._~`) to
+/// literals while preserving reserved/non-ASCII percent-escapes verbatim.
+fn normalize_unreserved_pct(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut out = String::with_capacity(seg.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                let decoded = (hi << 4) | lo;
+                if is_rfc3986_unreserved(decoded) {
+                    out.push(decoded as char);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        let ch = seg[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Validated URL path preserving trailing slashes while rejecting traversal, `//`, and `..;`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CleanPath {
@@ -287,7 +324,7 @@ impl CleanPath {
             {
                 return Err(PathError::TraversalOrSeparator);
             }
-            segs.push(seg.to_owned());
+            segs.push(normalize_unreserved_pct(seg));
         }
         Ok(Self {
             segs,
@@ -737,6 +774,18 @@ mod tests {
                 .unwrap()
                 .to_url_path(),
             "/files/my%20doc%2B1"
+        );
+        // M2: RFC 3986 unreserved percent-escapes canonicalize to literals, while
+        // reserved and non-ASCII percent-escapes remain untouched.
+        assert_eq!(
+            CleanPath::parse("/api/%61dmin/x").unwrap().to_url_path(),
+            "/api/admin/x"
+        );
+        assert_eq!(
+            CleanPath::parse("/%41%30%2d%2E%5f%7E/%E6%97%A5/%2561")
+                .unwrap()
+                .to_url_path(),
+            "/A0-._~/%E6%97%A5/%2561"
         );
         // Legitimate matrix parameter on a non-dot segment is allowed.
         assert_eq!(

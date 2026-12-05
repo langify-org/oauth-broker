@@ -559,8 +559,8 @@ impl Spec<Parsed> {
         match (&self.ui.operator_token_file, self.ui.allow_unauthenticated) {
             (Some(p), false) => non_empty_path(p.as_path(), "ui.operator_token_file")?,
             (None, true) => ensure(
-                s.ui_listen.ip().is_loopback(),
-                "allow_unauthenticated needs loopback",
+                s.ui_listen.ip().is_loopback() && self.ui.public_base_url.is_loopback_http(),
+                "allow_unauthenticated requires loopback ui_listen and loopback http public_base_url",
             )?,
             _ => {
                 return Err(ConfigError::Invalid(
@@ -894,7 +894,7 @@ upstream = "https://mcp.notion.com/mcp"
 dir = "/var/lib/oauth-broker/vault"
 key_file = "storage.key"
 [ui]
-public_base_url = "https://auth.example.com"
+public_base_url = "http://127.0.0.1:8092"
 allow_unauthenticated = true
 [clients.c]
 token_file = "c.token"
@@ -986,6 +986,15 @@ upstream = "https://api.example.com/v1"
         s.ui.operator_token_file = None;
         s.ui.allow_unauthenticated = true;
         s.server.ui_listen = SocketAddr::from(([0, 0, 0, 0], 8092));
+        s.ui.public_base_url = PublicBaseUrl::from_str("http://127.0.0.1:8092").unwrap();
+        assert!(s.validate(None).is_err());
+
+        // M1: allow_unauthenticated = true MUST reject non-loopback public_base_url even with loopback ui_listen!
+        let mut s = sample();
+        s.ui.operator_token_file = None;
+        s.ui.allow_unauthenticated = true;
+        s.server.ui_listen = SocketAddr::from(([127, 0, 0, 1], 8092));
+        s.ui.public_base_url = PublicBaseUrl::from_str("https://example.ts.net").unwrap();
         assert!(s.validate(None).is_err());
 
         let mut s = sample();

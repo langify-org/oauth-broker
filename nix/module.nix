@@ -22,6 +22,12 @@ let
   attrsOr = x: if builtins.isAttrs x then x else { };
   storageCfg = attrsOr (cfg.settings.storage or null);
   uiCfg = attrsOr (cfg.settings.ui or null);
+  allowUnauth = (uiCfg.allow_unauthenticated or false) == true;
+  publicBaseUrl = uiCfg.public_base_url or null;
+  isLoopbackHttpUrl =
+    u:
+    builtins.isString u
+    && (builtins.match "http://(127\\.0\\.0\\.1|\\[::1])(:[0-9]+)?(/.*)?" u != null);
   storageDir = storageCfg.dir or "${cfg.stateDir}/vault";
   stateDirNorm = normAbsPath cfg.stateDir;
   storageDirNorm = normAbsPath storageDir;
@@ -87,6 +93,7 @@ in
       (assertThat (cfg.gid == null || cfg.group == "oauth-broker") "services.oauth-broker.gid only applies when group is \"oauth-broker\"")
       (assertThat (resolvedKeyFile == null || !(isInsideDir storageDir resolvedKeyFile)) "services.oauth-broker.settings.storage.key_file must not be located inside settings.storage.dir")
       (assertThat (!cfg.openFirewall || proxyPortMatch != null) "services.oauth-broker.openFirewall requires settings.server.proxy_listen to end with :<port>")
+      (assertThat (!allowUnauth || isLoopbackHttpUrl publicBaseUrl) "services.oauth-broker.settings.ui.allow_unauthenticated requires settings.ui.public_base_url to start with http://127.0.0.1 or http://[::1]")
     ] ++ secretFileAssertions;
 
     environment.systemPackages = [ cfg.package ];

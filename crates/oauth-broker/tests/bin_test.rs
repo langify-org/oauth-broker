@@ -303,15 +303,29 @@ async fn send_http1(
     send_raw_http1(addr, &bytes).await
 }
 
-fn assert_security_headers(resp: &RawHttpResp) {
+fn assert_security_headers(resp: &RawHttpResp, is_https: bool) {
     assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(resp.header("x-frame-options"), Some("DENY"));
     assert_eq!(resp.header("referrer-policy"), Some("no-referrer"));
     assert_eq!(resp.header("cache-control"), Some("no-store"));
     let csp = resp.header("content-security-policy").expect("CSP header");
     assert!(csp.contains("default-src 'none'"));
-    assert!(csp.contains("form-action 'self'"));
     assert!(csp.contains("frame-ancestors 'none'"));
+    if is_https {
+        assert!(
+            csp.contains("form-action 'self' https:;"),
+            "expected HTTPS form-action CSP, got: {csp}"
+        );
+        assert!(
+            !csp.contains("http:"),
+            "HTTPS CSP must not allow http: form-action: {csp}"
+        );
+    } else {
+        assert!(
+            csp.contains("form-action 'self' https: http:;"),
+            "expected loopback HTTP form-action CSP, got: {csp}"
+        );
+    }
 }
 
 fn extract_query_param(url: &str, key: &str) -> Option<String> {
@@ -699,6 +713,26 @@ fn cli_check_offline_and_online_validation() {
         .output()
         .unwrap();
     assert!(!out.status.success());
+
+    // 8. M1: `allow_unauthenticated = true` with non-loopback `public_base_url` MUST fail!
+    let non_lb_url = dir.path().join("nonlb-url.toml");
+    let non_lb_url_cfg = build_toml(
+        &vault,
+        "https://example.ts.net",
+        "https://idp.example.com",
+        "https://api.example.com",
+        None,
+        64,
+        true,
+    );
+    write_file(&non_lb_url, &non_lb_url_cfg);
+    let out = Command::new(bin)
+        .args(["check", "--config"])
+        .arg(&non_lb_url)
+        .arg("--offline")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
 }
 
 // -----------------------------------------------------------------------------
@@ -739,7 +773,7 @@ async fn ui_security_guards_cookie_shadowing_rate_limit_and_logout_revocation() 
     let r = send_http1(ui_addr, "GET", "/healthz", &[("Host", "other.local")], b"").await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["status"], "ok");
-    assert_security_headers(&r);
+    assert_security_headers(&r, true);
 
     // 2. Host check rejects mismatched Host (400) and accepts default port :443.
     let r_bad_host = send_http1(
@@ -751,7 +785,7 @@ async fn ui_security_guards_cookie_shadowing_rate_limit_and_logout_revocation() 
     )
     .await;
     assert_eq!(r_bad_host.status, 400);
-    assert_security_headers(&r_bad_host);
+    assert_security_headers(&r_bad_host, true);
 
     let r_443 = send_http1(
         ui_addr,
@@ -762,7 +796,7 @@ async fn ui_security_guards_cookie_shadowing_rate_limit_and_logout_revocation() 
     )
     .await;
     assert_eq!(r_443.status, 200);
-    assert_security_headers(&r_443);
+    assert_security_headers(&r_443, true);
 
     // 3. POST CSRF checks: missing Origin, wrong Origin, cross-site Sec-Fetch-Site -> 403!
     let form = format!("token={OPERATOR_TOKEN}");
@@ -794,7 +828,7 @@ async fn ui_security_guards_cookie_shadowing_rate_limit_and_logout_revocation() 
     ] {
         let r = send_http1(ui_addr, "POST", "/login", &hdrs, form.as_bytes()).await;
         assert_eq!(r.status, 403, "CSRF check failed for {label}");
-        assert_security_headers(&r);
+        assert_security_headers(&r, true);
     }
 
     // 4. /api/status Bearer rate-limiting (10 x 401 -> 429) + non-DoS valid operator token!
@@ -826,7 +860,7 @@ async fn ui_security_guards_cookie_shadowing_rate_limit_and_logout_revocation() 
     .await;
     assert_eq!(r_429.status, 429);
     assert_eq!(r_429.json()["error"], "rate_limited");
-    assert_security_headers(&r_429);
+    assert_security_headers(&r_429, true);
 
     // Valid operator Bearer STILL succeeds despite brute-force spam (non-DoS AuthGate)!
     let valid_bearer = format!("Bearer {OPERATOR_TOKEN}");
@@ -894,7 +928,33 @@ async fn ui_security_guards_cookie_shadowing_rate_limit_and_logout_revocation() 
     .await;
     assert_eq!(r_api_shadow.status, 200);
 
-    // 7. M3 POST /logout bumps session_epoch AND immediately invalidates the old session cookie!
+    // 7a. M3: If vault persistence fails during POST /logout, UI STILL clears the browser cookie
+    //         (Set-Cookie Max-Age=0) AND does not silently advance AuthGate epoch!
+    let decoy = dir.path().join("logout-decoy");
+    write_file(&decoy, "x");
+    let tmp_vault_file = vault.join("state.sealed.tmp");
+    std::os::unix::fs::symlink(&decoy, &tmp_vault_file).unwrap();
+    let r_logout_fail = send_http1(
+        ui_addr,
+        "POST",
+        "/logout",
+        &[
+            ("Host", "auth.example.com"),
+            ("Origin", "https://auth.example.com"),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Cookie", &shadowed),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(r_logout_fail.status, 500);
+    let fail_clear_ck = r_logout_fail
+        .set_cookie_header(cookie_name)
+        .expect("POST /logout MUST still clear cookie on vault error");
+    assert!(fail_clear_ck.contains("Max-Age=0"));
+    std::fs::remove_file(&tmp_vault_file).unwrap();
+
+    // 7b. M3 POST /logout persists session_epoch BEFORE updating AuthGate AND invalidates old cookie!
     let r_logout = send_http1(
         ui_addr,
         "POST",
@@ -1097,6 +1157,7 @@ async fn ui_subpath_public_base_url_and_unauthenticated_mode() {
 
     let r_u_dash = send_http1(u_addr, "GET", "/", &[], b"").await;
     assert_eq!(r_u_dash.status, 200);
+    assert_security_headers(&r_u_dash, false);
     assert!(r_u_dash
         .body_str()
         .contains("Unauthenticated UI mode is enabled"));

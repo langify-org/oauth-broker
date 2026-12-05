@@ -62,8 +62,8 @@ Required section (fail-closed authentication).
 |---|---|---|---|
 | `public_base_url` | `PublicBaseUrl` | *(required)* | `https://` or loopback IP `http://` (no `http://localhost`, query, or fragment); optional clean subpath (e.g. `https://auth.example.com/broker`) mounts the UI at that subpath while keeping `/healthz` at root and subpath |
 | `title` | string | `"OAuth Broker"` | Must not be blank |
-| `operator_token_file` | `SecretPath` | — | XOR with `allow_unauthenticated = true`; token must be `>= 32` bytes |
-| `allow_unauthenticated` | bool | `false` | XOR with `operator_token_file`; permitted **only** when `server.ui_listen` is loopback |
+| `operator_token_file` | `SecretPath` | — | XOR with `allow_unauthenticated = true`; token must be `>= 32` bytes (rotating and restarting automatically invalidates all existing session cookies) |
+| `allow_unauthenticated` | bool | `false` | XOR with `operator_token_file`; permitted **only** when `server.ui_listen` is loopback **and** `ui.public_base_url` is loopback HTTP (`http://127.0.0.1...` or `http://[::1]...`) |
 
 ### `[clients.<name>]`
 
@@ -117,7 +117,7 @@ Required non-empty map matched longest-prefix-first on path-segment boundaries (
 | `upstream` | `OutboundUrl` | *(required)* | Target base URL (clean path, no query string); matched prefix is rewritten via `CleanPath` preserving trailing slashes and request query strings |
 | `extra_headers` | table | `{}` | Static non-secret headers; forbids `Host`, `Authorization`, `Cookie`, `Content-Length`, hop-by-hop headers, and colliding with the credential's `InjectAs.header` |
 
-Route `<prefix>` must start with `/`, omit trailing `/` (except `"/"`), pass `CleanPath` (rejecting `//`, `.`, `..`, `%2e%2e`, `..;`, `\`, `%2f`, `%5c`, `%00`, `?`, `#`, whitespace, and control chars), and cannot equal or sit under `/healthz`.
+Route `<prefix>` must start with `/`, omit trailing `/` (except `"/"`), pass `CleanPath` (canonicalizing RFC 3986 unreserved `%xx` escapes while rejecting `//`, `.`, `..`, `%2e%2e`, `..;`, `\`, `%2f`, `%5c`, `%00`, `?`, `#`, whitespace, and control chars), and cannot equal or sit under `/healthz`. Non-dot matrix parameters (e.g. `;v=1`) are preserved verbatim; avoid relying solely on nested route prefixes for ACL isolation if an upstream strips path-segment matrix parameters.
 
 ### Complete `config.toml` Example
 
@@ -183,7 +183,7 @@ When `ui.public_base_url` includes a subpath (e.g. `/broker`), all UI and `/api/
 | `ui_listen` | `GET /healthz` | None | `200 OK` JSON `{"status":"ok"}` |
 | `ui_listen` | `GET /api/status` | `Host` + (session cookie OR operator Bearer via verify-first `AuthGate` rate limiter OR unauth loopback) | `200 OK` secret-free JSON (`429` + `Retry-After: 60` if rate-limited; `credentials[]` with `id`, `kind`, `routes`, `state`, `expires_at`, `has_refresh_token`, `has_dcr_registration`, `pinned_endpoints`, `last_error`, `backoff_active`, `manual_paste`) |
 | `ui_listen` | `GET /login`, `POST /login` | `Host` (+ `Origin`/`Sec-Fetch-Site` on `POST`) | Operator login (verify-first constant-time check before 10 fails/60s failure window) issuing 30d revocable session cookie (`__Host-broker_session` on HTTPS, `broker_session` on loopback HTTP) |
-| `ui_listen` | `POST /logout` | `Host` + `Origin`/`Sec-Fetch-Site` | Increments and persists `session_epoch` in the vault (revoking **all** active sessions immediately) and expires the browser session cookie (`Max-Age=0`) |
+| `ui_listen` | `POST /logout` | `Host` + `Origin`/`Sec-Fetch-Site` | Atomically persists incremented `session_epoch` to the vault before updating in-memory `AuthGate` (revoking **all** active sessions durably), and always expires the browser session cookie (`Max-Age=0`) even on vault error |
 | `ui_listen` | `GET /` | `Host` + browser session | Zero-JS HTML credential dashboard |
 | `ui_listen` | `POST /auth/start/{id}` | `Host` + `Origin`/`Sec-Fetch-Site` + session | Interactive discovery, confirmation screen (on first/changed endpoints), DCR, flow cookie (`__Host-broker_flow` on HTTPS, `broker_flow` on loopback HTTP; 15m TTL refreshed on reuse) + redirect or manual-paste form |
 | `ui_listen` | `GET /auth/callback/{id}` | `Host` + session + flow cookie | OAuth 2.1 callback (PKCE S256 + strict RFC 9207 `iss` + vault persist) |
@@ -209,7 +209,7 @@ Flake exports: `nixosModules.default` (sets `package` automatically), `nixosModu
 Module safeguards:
 
 - **Build-time check**: runs `oauth-broker check --config ... --offline` while building `/etc/oauth-broker/config.toml`.
-- **Eval-time assertions**: rejects `/nix/store/` paths or Nix path literals on all `credentials`, `encryptedCredentials`, `stateDir`, `storage.dir`, and `*_file` keys, and blocks `storage.key_file` inside `storage.dir`.
+- **Eval-time assertions**: rejects `/nix/store/` paths or Nix path literals on all `credentials`, `encryptedCredentials`, `stateDir`, `storage.dir`, and `*_file` keys, blocks `storage.key_file` inside `storage.dir`, and requires a loopback HTTP `ui.public_base_url` (`http://127.0.0.1` or `http://[::1]`) whenever `ui.allow_unauthenticated = true`.
 - **Directory ordering & namespace safety**: manages `/var/lib/*` state/vault directories via `StateDirectory=` (`0700`), orders non-`/var/lib` `stateDir`/`storage.dir` units after/wants `systemd-tmpfiles-setup.service`, and sets `ReadWritePaths = [ "-${storage.dir}" ]` so initial switches never hit `226/NAMESPACE`.
 - **Systemd hardening**: non-`mkDefault` core hardening (`MemorySwapMax = 0`, `LimitCORE = 0`, `UMask = "0077"`, `NoNewPrivileges = true`, `CapabilityBoundingSet = ""`, `AmbientCapabilities = ""`, `SystemCallArchitectures = "native"`) plus `lib.mkDefault` container-adaptable sandboxing (`ProtectProc = "invisible"`, `ProcSubset = "pid"`, `ProtectSystem = "strict"`, `ProtectHome = true`, `MemoryDenyWriteExecute = true`, `RestrictAddressFamilies`, syscall filters) so unprivileged Incus LXC containers can override proc/mount sandboxing cleanly if needed.
 

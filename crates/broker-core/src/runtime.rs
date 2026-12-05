@@ -662,12 +662,13 @@ impl Operator {
         .map_err(|e| OperatorError::Vault(format!("effect task join failed: {e}")))
     }
     pub async fn logout(&self, _: &SessionProof) -> Result<(), OperatorError> {
-        let ep = self.0.auth_gate.bump_session_epoch();
         let in_flight = self.0.tracker.track();
-        let vault = self.0.vault.clone();
+        let inner = Arc::clone(&self.0);
         tokio::spawn(async move {
             let _guard = in_flight;
-            vault.save_session_epoch(ep).await
+            let new_ep = inner.vault.bump_and_save_session_epoch().await?;
+            inner.auth_gate.set_session_epoch(new_ep);
+            Ok::<(), crate::sealed::SealedError>(())
         })
         .await
         .map_err(|e| OperatorError::Vault(format!("logout task join failed: {e}")))?
@@ -973,14 +974,17 @@ pub fn open(
         Instant::now(),
         unix_now(),
     )?;
-    let op_v = match loaded.ui.operator_token_file {
-        Some(LoadedSecret::Operator(s)) => Some(KeyedVerifier::single(
-            s.expose(ExposeWitness::for_wire()).as_bytes(),
-        )?),
-        None => None,
+    let skey = Zeroizing::new(skey);
+    let (op_v, effective_skey) = match loaded.ui.operator_token_file {
+        Some(LoadedSecret::Operator(s)) => {
+            let bytes = s.expose(ExposeWitness::for_wire()).as_bytes();
+            let v = KeyedVerifier::single(bytes)?;
+            (Some(v), hmac_sha256(&*skey, bytes))
+        }
+        None => (None, *skey),
         _ => return Err(OpenError::Secret("invalid operator secret".into())),
     };
-    let auth_gate = AuthGate::new(op_v, skey, sepoch);
+    let auth_gate = AuthGate::new(op_v, effective_skey, sepoch);
     let (mut pairs, mut acl) = (Vec::new(), BTreeMap::new());
     for (name, c) in loaded.clients {
         let LoadedSecret::InboundClient(s) = c.token_file else {

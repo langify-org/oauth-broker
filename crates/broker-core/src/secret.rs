@@ -224,11 +224,11 @@ pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
         opad[i] ^= block[i];
     }
     let inner = Sha256::new()
-        .chain_update(*ipad)
+        .chain_update(ipad.as_slice())
         .chain_update(msg)
         .finalize();
     Sha256::new()
-        .chain_update(*opad)
+        .chain_update(opad.as_slice())
         .chain_update(inner)
         .finalize()
         .into()
@@ -332,10 +332,10 @@ impl AuthGate {
         else {
             return false;
         };
-        let (Ok(epoch), Ok(exp)) = (ep.parse::<u64>(), exp.parse::<u64>()) else {
+        let (Ok(epoch), Ok(exp_unix)) = (ep.parse::<u64>(), exp.parse::<u64>()) else {
             return false;
         };
-        if epoch != self.session_epoch.load(Ordering::Acquire) || now_unix >= exp {
+        if epoch != self.session_epoch.load(Ordering::Acquire) || now_unix >= exp_unix {
             return false;
         }
         let Ok(sig) = URL_SAFE_NO_PAD.decode(sig_s) else {
@@ -344,11 +344,11 @@ impl AuthGate {
         sig.len() == 32
             && ct_eq_bytes(
                 &sig,
-                &hmac_sha256(&*self.session_key, format!("v1.{epoch}.{exp}").as_bytes()),
+                &hmac_sha256(&*self.session_key, format!("v1.{ep}.{exp}").as_bytes()),
             )
     }
-    pub(crate) fn bump_session_epoch(&self) -> u64 {
-        self.session_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    pub(crate) fn set_session_epoch(&self, epoch: u64) {
+        self.session_epoch.fetch_max(epoch, Ordering::AcqRel);
     }
 }
 
@@ -463,9 +463,28 @@ mod tests {
         assert!(!gate.verify_session(&cookie, now + SESSION_TTL_SECS));
         assert!(!gate.verify_session(&format!("{cookie}x"), now));
 
-        assert_eq!(gate.bump_session_epoch(), 4);
+        let parts: Vec<&str> = cookie.split('.').collect();
+        assert_eq!(parts.len(), 4);
+        // L8: Non-canonical integer encodings (`+3`, `03`, `+exp`, `0exp`) MUST be rejected.
+        for bad in [
+            format!("v1.+{}.{}.{}", parts[1], parts[2], parts[3]),
+            format!("v1.0{}.{}.{}", parts[1], parts[2], parts[3]),
+            format!("v1.{}.+{}.{}", parts[1], parts[2], parts[3]),
+            format!("v1.{}.0{}.{}", parts[1], parts[2], parts[3]),
+        ] {
+            assert!(
+                !gate.verify_session(&bad, now),
+                "non-canonical cookie should fail: {bad}"
+            );
+        }
+
+        gate.set_session_epoch(4);
+        // Monotonic fetch_max: a lower epoch must never downgrade session_epoch.
+        gate.set_session_epoch(2);
         assert!(!gate.verify_session(&cookie, now));
-        assert!(gate.verify_session(&gate.mint_session(now), now));
+        let next_cookie = gate.mint_session(now);
+        assert!(next_cookie.starts_with("v1.4."));
+        assert!(gate.verify_session(&next_cookie, now));
     }
 
     #[test]

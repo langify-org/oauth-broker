@@ -656,15 +656,7 @@ impl Slot {
                     }
                     eff.push(Effect::WakeWaiters);
                 } else if !ok {
-                    // On same-grant-scope re-login persist failure, do NOT RFC 7009 revoke the
-                    // failed handshake tokens (would revoke the existing live grant on Google).
-                    let same_live = matches!(
-                        &self.chain,
-                        Chain::Granted(cur_iss, _) if cur_iss.same_grant_scope(&c.issuer)
-                    );
-                    if !same_live {
-                        push_revoke(&mut eff, Displaced::from_grant(c.issuer, c.grant));
-                    }
+                    push_revoke(&mut eff, Displaced::from_grant(c.issuer, c.grant));
                     eff.push(Effect::HandshakeReply(
                         Some(txn),
                         HandshakeResult::PersistFailed,
@@ -693,6 +685,18 @@ impl Slot {
                     eff.push(Effect::WakeWaiters);
                 }
             }
+        }
+        // Unified RFC 7009 §2.1 safety filter: never remotely revoke any token whose
+        // issuer shares grant scope with the live grant (prevents grant-wide self-revocation
+        // across re-login, failed persist, drained stale commits, and stale-epoch orphans).
+        if let Chain::Granted(live_iss, _) = &self.chain {
+            eff.retain_mut(|e| match e {
+                Effect::RevokeRemote(d) => {
+                    d.0.retain(|item| !item.issuer.same_grant_scope(live_iss));
+                    !d.0.is_empty()
+                }
+                _ => true,
+            });
         }
         eff
     }
@@ -975,6 +979,25 @@ mod tests {
                 persisted_accesses: self.persisted_accesses.clone(),
             }
         }
+        fn record_same_scope_drop(
+            &mut self,
+            dropped_issuer: &Issuer,
+            toks: impl IntoIterator<Item = String>,
+            metrics: &mut BfsMetrics,
+        ) {
+            if let Chain::Granted(live_iss, _) = &self.slot.chain {
+                if dropped_issuer.same_grant_scope(live_iss) {
+                    let mut any = false;
+                    for tok in toks {
+                        self.ledger.insert(tok, TokenState::SupersededSameIssuer);
+                        any = true;
+                    }
+                    if any {
+                        metrics.same_issuer_silent_drops += 1;
+                    }
+                }
+            }
+        }
         fn apply_effects(&mut self, effects: Vec<Effect>, metrics: &mut BfsMetrics) {
             for eff in effects {
                 match eff {
@@ -1039,6 +1062,12 @@ mod tests {
                     }
                     Effect::RevokeRemote(displaced) => {
                         for item in displaced.0 {
+                            if let Chain::Granted(live_iss, _) = &self.slot.chain {
+                                assert!(
+                                    !item.issuer.same_grant_scope(live_iss),
+                                    "L3 violated: RevokeRemote item shares grant scope with live grant"
+                                );
+                            }
                             let tok = match item.token {
                                 RevokeSecret::Access(a) => {
                                     a.expose(ExposeWitness::for_wire()).to_owned()
@@ -1329,12 +1358,17 @@ mod tests {
             Action::CommitHandshake(idx) => {
                 let hs = w.handshakes.remove(idx);
                 let (acc, refr) = (w.mint('a'), hs.has_refresh.then(|| w.mint('r')));
+                let hs_iss = test_issuer(hs.issuer_id);
+                let mut hs_toks = vec![acc.clone()];
+                if let Some(ref r) = refr {
+                    hs_toks.push(r.clone());
+                }
                 let e = w.slot.step(
                     w.now_mono,
                     w.now_unix,
                     Event::HandshakeCommit {
                         start_epoch: hs.start_epoch,
-                        issuer: test_issuer(hs.issuer_id),
+                        issuer: Arc::clone(&hs_iss),
                         tokens: OAuthTokens {
                             access: Secret::new(Zeroizing::new(acc)),
                             refresh: refr.map(|r| Secret::new(Zeroizing::new(r))),
@@ -1342,6 +1376,11 @@ mod tests {
                         },
                     },
                 );
+                if e.iter()
+                    .any(|x| matches!(x, Effect::HandshakeReply(_, HandshakeResult::StaleFlow)))
+                {
+                    w.record_same_scope_drop(&hs_iss, hs_toks, m);
+                }
                 w.apply_effects(e, m);
             }
             Action::InstallStage12(iss) => {
@@ -1368,12 +1407,14 @@ mod tests {
                 } else {
                     fl.refresh_tok
                 };
+                let fl_iss = test_issuer(fl.issuer_id);
+                let toks = [new_acc.clone(), new_ref.clone()];
                 let e = w.slot.step(
                     w.now_mono,
                     w.now_unix,
                     Event::RefreshHttpDone {
                         flight_epoch: fl.flight_epoch,
-                        issuer: test_issuer(fl.issuer_id),
+                        issuer: Arc::clone(&fl_iss),
                         outcome: RefreshHttpOutcome::Ok(OAuthTokens {
                             access: Secret::new(Zeroizing::new(new_acc)),
                             refresh: Some(Secret::new(Zeroizing::new(new_ref))),
@@ -1381,6 +1422,9 @@ mod tests {
                         }),
                     },
                 );
+                if !e.iter().any(|x| matches!(x, Effect::Persist { .. })) {
+                    w.record_same_scope_drop(&fl_iss, toks, m);
+                }
                 w.apply_effects(e, m);
             }
             Action::RefreshInvalidGrant(idx) => {
@@ -1392,18 +1436,23 @@ mod tests {
                 {
                     m.post_watchdog_refresh_recoveries += 1;
                 }
+                let fl_iss = test_issuer(fl.issuer_id);
+                let tok = fl.refresh_tok.clone();
                 let e = w.slot.step(
                     w.now_mono,
                     w.now_unix,
                     Event::RefreshHttpDone {
                         flight_epoch: fl.flight_epoch,
-                        issuer: test_issuer(fl.issuer_id),
+                        issuer: Arc::clone(&fl_iss),
                         outcome: RefreshHttpOutcome::InvalidGrant(
                             "invalid_grant".into(),
                             Secret::new(Zeroizing::new(fl.refresh_tok)),
                         ),
                     },
                 );
+                if !e.iter().any(|x| matches!(x, Effect::Persist { .. })) {
+                    w.record_same_scope_drop(&fl_iss, [tok], m);
+                }
                 w.apply_effects(e, m);
             }
             Action::RefreshTransient(idx) => {
@@ -1415,18 +1464,23 @@ mod tests {
                 {
                     m.post_watchdog_refresh_recoveries += 1;
                 }
+                let fl_iss = test_issuer(fl.issuer_id);
+                let tok = fl.refresh_tok.clone();
                 let e = w.slot.step(
                     w.now_mono,
                     w.now_unix,
                     Event::RefreshHttpDone {
                         flight_epoch: fl.flight_epoch,
-                        issuer: test_issuer(fl.issuer_id),
+                        issuer: Arc::clone(&fl_iss),
                         outcome: RefreshHttpOutcome::Transient(
                             "network".into(),
                             Secret::new(Zeroizing::new(fl.refresh_tok)),
                         ),
                     },
                 );
+                if !e.iter().any(|x| matches!(x, Effect::WakeWaiters)) {
+                    w.record_same_scope_drop(&fl_iss, [tok], m);
+                }
                 w.apply_effects(e, m);
             }
             Action::WatchdogPanic(idx) => {
@@ -1473,6 +1527,13 @@ mod tests {
                 } else {
                     m.persist_failures += 1;
                 }
+                let grant_toks = |g: &Grant| {
+                    let mut v = vec![g.access.expose(ExposeWitness::for_wire()).to_owned()];
+                    if let Some(r) = &g.refresh {
+                        v.push(r.expose(ExposeWitness::for_wire()).to_owned());
+                    }
+                    v
+                };
                 let commit_info = w
                     .slot
                     .pending_commits
@@ -1483,50 +1544,23 @@ mod tests {
                             c.is_handshake,
                             c.epoch == w.slot.epoch,
                             Arc::clone(&c.issuer),
-                            c.grant.access.expose(ExposeWitness::for_wire()).to_owned(),
-                            c.grant
-                                .refresh
-                                .as_ref()
-                                .map(|r| r.expose(ExposeWitness::for_wire()).to_owned()),
+                            c.grant.refresh.is_some(),
+                            grant_toks(&c.grant),
                         )
                     });
-                let mut old_refresh_acc = None;
-                let mut same_issuer_dropped = Vec::new();
-                if let Some((is_hs, epoch_match, hs_iss, hs_acc, hs_ref)) = commit_info {
-                    if epoch_match {
-                        if !is_hs {
-                            old_refresh_acc = w
-                                .slot
-                                .chain
-                                .grant()
-                                .map(|g| g.access.expose(ExposeWitness::for_wire()).to_owned());
-                        } else if effective_ok {
-                            if hs_ref.is_none() {
-                                m.visited_refreshless_handshake_committed += 1;
-                            }
-                            if let Chain::Granted(cur_iss, cur_g) = &w.slot.chain {
-                                if cur_iss.same_grant_scope(&hs_iss) {
-                                    same_issuer_dropped.push(
-                                        cur_g.access.expose(ExposeWitness::for_wire()).to_owned(),
-                                    );
-                                    if let Some(r) = &cur_g.refresh {
-                                        same_issuer_dropped
-                                            .push(r.expose(ExposeWitness::for_wire()).to_owned());
-                                    }
-                                    m.same_issuer_silent_drops += 1;
-                                }
-                            }
-                        } else if let Chain::Granted(cur_iss, _) = &w.slot.chain {
-                            if cur_iss.same_grant_scope(&hs_iss) {
-                                same_issuer_dropped.push(hs_acc);
-                                if let Some(r) = hs_ref {
-                                    same_issuer_dropped.push(r);
-                                }
-                                m.same_issuer_silent_drops += 1;
-                            }
-                        }
+                let cur_grant_info = match &w.slot.chain {
+                    Chain::Granted(cur_iss, cur_g) => {
+                        Some((Arc::clone(cur_iss), grant_toks(cur_g)))
                     }
-                }
+                    _ => None,
+                };
+                let other_pending: Vec<_> = w
+                    .slot
+                    .pending_commits
+                    .iter()
+                    .filter(|c| c.txn != job.txn)
+                    .map(|c| (Arc::clone(&c.issuer), grant_toks(&c.grant)))
+                    .collect();
                 let e = w.slot.step(
                     w.now_mono,
                     w.now_unix,
@@ -1535,11 +1569,27 @@ mod tests {
                         ok: effective_ok,
                     },
                 );
-                if let Some(old) = old_refresh_acc {
-                    w.ledger.insert(old, TokenState::Invalidated);
-                }
-                for tok in same_issuer_dropped {
-                    w.ledger.insert(tok, TokenState::SupersededSameIssuer);
+                if let Some((is_hs, epoch_match, c_iss, has_ref, c_toks)) = commit_info {
+                    if !epoch_match {
+                        w.record_same_scope_drop(&c_iss, c_toks, m);
+                    } else if !is_hs {
+                        if let Some((_, cur_toks)) = cur_grant_info {
+                            w.ledger
+                                .insert(cur_toks[0].clone(), TokenState::Invalidated);
+                        }
+                    } else if effective_ok {
+                        if !has_ref {
+                            m.visited_refreshless_handshake_committed += 1;
+                        }
+                        if let Some((cur_iss, cur_toks)) = cur_grant_info {
+                            w.record_same_scope_drop(&cur_iss, cur_toks, m);
+                        }
+                        for (pc_iss, pc_toks) in other_pending {
+                            w.record_same_scope_drop(&pc_iss, pc_toks, m);
+                        }
+                    } else {
+                        w.record_same_scope_drop(&c_iss, c_toks, m);
+                    }
                 }
                 w.apply_effects(e, m);
             }
@@ -1878,5 +1928,165 @@ mod tests {
             PendingError::StaleEpoch
         );
         assert_eq!(tbl.len(), 0);
+    }
+
+    #[test]
+    fn unified_exit_filter_drops_same_scope_stale_orphans_but_revokes_after_explicit_revoke() {
+        let t0 = Instant::now();
+        let u0 = 1_750_000_000u64;
+        let iss1 = test_issuer(1);
+        let iss2 = test_issuer(2);
+
+        let commit = |slot: &mut Slot, iss: &Arc<Issuer>, a: &str, r: &str| {
+            let ep = slot.epoch();
+            let e = slot.step(
+                t0,
+                u0,
+                Event::HandshakeCommit {
+                    start_epoch: ep,
+                    issuer: Arc::clone(iss),
+                    tokens: OAuthTokens {
+                        access: Secret::new(Zeroizing::new(a.into())),
+                        refresh: Some(Secret::new(Zeroizing::new(r.into()))),
+                        expires_in: Some(10),
+                    },
+                },
+            );
+            let txn = e
+                .iter()
+                .find_map(|x| match x {
+                    Effect::Persist { txn, .. } => Some(*txn),
+                    _ => None,
+                })
+                .unwrap();
+            slot.step(t0, u0, Event::Persisted { txn, ok: true })
+        };
+
+        // 1. In-flight refresh superseded by same-issuer re-login -> stale orphan silently dropped!
+        let mut s_same = Slot::new([0xaa; 32], Chain::Unpinned);
+        commit(&mut s_same, &iss1, "a1", "r1");
+        let e = s_same.step(
+            t0 + Duration::from_secs(20),
+            u0 + 20,
+            Event::Lease(TEST_MARGIN),
+        );
+        let job = e
+            .into_iter()
+            .find_map(|x| match x {
+                Effect::SpawnRefresh(j) => Some(j),
+                _ => None,
+            })
+            .unwrap();
+        let relog_effs = commit(&mut s_same, &iss1, "a2", "r2");
+        assert!(
+            !relog_effs
+                .iter()
+                .any(|x| matches!(x, Effect::RevokeRemote(_))),
+            "same-issuer re-login must not emit RevokeRemote"
+        );
+        let orphan_effs = s_same.step(
+            t0 + Duration::from_secs(21),
+            u0 + 21,
+            Event::RefreshHttpDone {
+                flight_epoch: job.flight_epoch,
+                issuer: Arc::clone(&iss1),
+                outcome: RefreshHttpOutcome::Ok(OAuthTokens {
+                    access: Secret::new(Zeroizing::new("a1-late".into())),
+                    refresh: Some(job.refresh),
+                    expires_in: Some(3600),
+                }),
+            },
+        );
+        assert!(
+            !orphan_effs
+                .iter()
+                .any(|x| matches!(x, Effect::RevokeRemote(_))),
+            "L3: stale-epoch refresh orphan for same live grant scope MUST be silently dropped"
+        );
+
+        // 2. In-flight refresh superseded by explicit Revoke -> stale orphan STILL hits RFC 7009!
+        let mut s_rev = Slot::new([0xbb; 32], Chain::Unpinned);
+        commit(&mut s_rev, &iss1, "a1", "r1");
+        let e = s_rev.step(
+            t0 + Duration::from_secs(20),
+            u0 + 20,
+            Event::Lease(TEST_MARGIN),
+        );
+        let job = e
+            .into_iter()
+            .find_map(|x| match x {
+                Effect::SpawnRefresh(j) => Some(j),
+                _ => None,
+            })
+            .unwrap();
+        let rev_effs = s_rev.step(t0 + Duration::from_secs(21), u0 + 21, Event::Revoke);
+        assert!(rev_effs
+            .iter()
+            .any(|x| matches!(x, Effect::RevokeRemote(_))));
+        let orphan_after_rev = s_rev.step(
+            t0 + Duration::from_secs(22),
+            u0 + 22,
+            Event::RefreshHttpDone {
+                flight_epoch: job.flight_epoch,
+                issuer: Arc::clone(&iss1),
+                outcome: RefreshHttpOutcome::Ok(OAuthTokens {
+                    access: Secret::new(Zeroizing::new("a1-late".into())),
+                    refresh: Some(job.refresh),
+                    expires_in: Some(3600),
+                }),
+            },
+        );
+        let revoked_count: usize = orphan_after_rev
+            .iter()
+            .filter_map(|x| match x {
+                Effect::RevokeRemote(d) => Some(d.0.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(
+            revoked_count, 2,
+            "stale-epoch refresh orphan after explicit Revoke MUST still hit RFC 7009"
+        );
+
+        // 3. In-flight refresh superseded by cross-issuer re-login -> stale orphan STILL hits RFC 7009!
+        let mut s_cross = Slot::new([0xcc; 32], Chain::Unpinned);
+        commit(&mut s_cross, &iss1, "a1", "r1");
+        let e = s_cross.step(
+            t0 + Duration::from_secs(20),
+            u0 + 20,
+            Event::Lease(TEST_MARGIN),
+        );
+        let job = e
+            .into_iter()
+            .find_map(|x| match x {
+                Effect::SpawnRefresh(j) => Some(j),
+                _ => None,
+            })
+            .unwrap();
+        let cross_relog = commit(&mut s_cross, &iss2, "a2", "r2");
+        assert!(cross_relog
+            .iter()
+            .any(|x| matches!(x, Effect::RevokeRemote(_))));
+        let orphan_cross = s_cross.step(
+            t0 + Duration::from_secs(21),
+            u0 + 21,
+            Event::RefreshHttpDone {
+                flight_epoch: job.flight_epoch,
+                issuer: Arc::clone(&iss1),
+                outcome: RefreshHttpOutcome::Ok(OAuthTokens {
+                    access: Secret::new(Zeroizing::new("a1-late".into())),
+                    refresh: Some(job.refresh),
+                    expires_in: Some(3600),
+                }),
+            },
+        );
+        let cross_revoked: usize = orphan_cross
+            .iter()
+            .filter_map(|x| match x {
+                Effect::RevokeRemote(d) => Some(d.0.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(cross_revoked, 2);
     }
 }

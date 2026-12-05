@@ -22,7 +22,8 @@ use maud::{html, Markup, DOCTYPE};
 use serde::Deserialize;
 use serde_json::json;
 
-const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const CSP_HTTPS: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'";
+const CSP_HTTP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http:; frame-ancestors 'none'; base-uri 'none'";
 const SESSION_MAX_AGE_SECS: u64 = 2_592_000;
 const FLOW_MAX_AGE_SECS: u64 = 900;
 
@@ -112,16 +113,18 @@ pub fn router(operator: Operator) -> Router {
             .route(&state.base_path, get(dashboard));
     }
 
+    let is_https = state.cfg().is_https;
     app.with_state(state.clone())
         .layer(middleware::from_fn_with_state(state, host_and_csrf_guard))
-        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(is_https, security_headers))
 }
 
 async fn healthz() -> impl IntoResponse {
     Json(json!({ "status": "ok" }))
 }
 
-async fn security_headers(req: Request, next: Next) -> Response {
+async fn security_headers(State(is_https): State<bool>, req: Request, next: Next) -> Response {
+    let csp = if is_https { CSP_HTTPS } else { CSP_HTTP };
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     for (k, v) in [
@@ -129,7 +132,7 @@ async fn security_headers(req: Request, next: Next) -> Response {
         (header::X_FRAME_OPTIONS, "DENY"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::CACHE_CONTROL, "no-store"),
-        (header::CONTENT_SECURITY_POLICY, CSP),
+        (header::CONTENT_SECURITY_POLICY, csp),
     ] {
         h.insert(k, HeaderValue::from_static(v));
     }
@@ -352,25 +355,24 @@ async fn login_post(State(state): State<UiState>, Form(form): Form<LoginForm>) -
 
 async fn logout_post(State(state): State<UiState>, headers: HeaderMap) -> Response {
     let cfg = state.cfg();
-    if !cfg.is_unauthenticated {
+    let resp = if !cfg.is_unauthenticated {
         if let Some(session) = state.session_cookie_proof(&headers) {
             if let Err(err) = state.operator.logout(&session).await {
-                return state.op_err(err);
+                tracing::warn!(error = %err, "failed to persist logout session epoch");
+                return with_cookie(
+                    state.op_err(err),
+                    cfg.session_cookie_name,
+                    "",
+                    0,
+                    cfg.is_https,
+                );
             }
         }
-    }
-    let dest = if cfg.is_unauthenticated {
-        "/"
+        see_other(&state.path("/login"))
     } else {
-        "/login"
+        see_other(&state.path("/"))
     };
-    with_cookie(
-        see_other(&state.path(dest)),
-        cfg.session_cookie_name,
-        "",
-        0,
-        cfg.is_https,
-    )
+    with_cookie(resp, cfg.session_cookie_name, "", 0, cfg.is_https)
 }
 
 #[derive(Deserialize, Default)]

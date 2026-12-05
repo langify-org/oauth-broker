@@ -377,6 +377,8 @@ async fn spawn_mock_upstream() -> (MockUpstreamState, SocketAddr) {
 
 struct Fixture {
     _tmp: TempDir,
+    vault_dir: std::path::PathBuf,
+    op_file: std::path::PathBuf,
     toml_cfg: String,
 }
 
@@ -429,6 +431,8 @@ upstream = "{up_url}/api/v1"
         );
         Self {
             _tmp: tmp,
+            vault_dir,
+            op_file,
             toml_cfg,
         }
     }
@@ -1070,4 +1074,192 @@ async fn n_m2_cancelled_operator_revoke_still_persists_and_drains_cleanly() {
         op2.status(&proof2).credentials[0].state,
         CredentialStateKind::NeedsLogin
     );
+}
+
+#[tokio::test]
+async fn fresh_m3_l8_rotation_invalidates_cookie_logout_persists_first_and_rejects_malleable_ints()
+{
+    use std::os::unix::fs::symlink;
+
+    let (as_st, _) = spawn_mock_as().await;
+    let (_, up_addr) = spawn_mock_upstream().await;
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
+
+    // 1. Login and check canonical vs non-canonical (L8) session cookies.
+    let cookie = {
+        let (_, op, _) = fix.open();
+        let (cookie, proof) = op.login(OP_TOKEN).unwrap();
+        assert!(op.check_session(&cookie).is_some());
+
+        let parts: Vec<&str> = cookie.split('.').collect();
+        assert_eq!(parts.len(), 4);
+        for bad in [
+            format!("v1.+{}.{}.{}", parts[1], parts[2], parts[3]),
+            format!("v1.0{}.{}.{}", parts[1], parts[2], parts[3]),
+            format!("v1.{}.+{}.{}", parts[1], parts[2], parts[3]),
+        ] {
+            assert!(
+                op.check_session(&bad).is_none(),
+                "L8: non-canonical session cookie must be rejected: {bad}"
+            );
+        }
+
+        // 2. M3 persist-before-publish logout: induce vault write failure via symlinked tmp file.
+        let decoy = fix._tmp.path().join("logout-decoy");
+        fs::write(&decoy, b"x").unwrap();
+        let tmp_file = fix.vault_dir.join("state.sealed.tmp");
+        symlink(&decoy, &tmp_file).unwrap();
+
+        assert!(
+            op.logout(&proof).await.is_err(),
+            "logout must fail when vault save fails"
+        );
+        assert!(
+            op.check_session(&cookie).is_some(),
+            "M3: AuthGate epoch must NOT advance when vault persistence fails"
+        );
+
+        // Clear fault: cookie still works, and rotating operator_token across restart invalidates it!
+        fs::remove_file(&tmp_file).unwrap();
+        cookie
+    };
+
+    // 3. Same operator token after restart -> cookie remains valid.
+    {
+        let (_, op_same, _) = fix.open();
+        assert!(op_same.check_session(&cookie).is_some());
+    }
+
+    // 4. M3: Rotate operator_token on disk and restart -> old 30-day session cookie MUST be invalid!
+    let rotated_op_token = "rotated-operator-secret-token-9876543210";
+    fs::write(&fix.op_file, rotated_op_token).unwrap();
+    {
+        let (_, op_rot, _) = fix.open();
+        assert!(
+            op_rot.check_session(&cookie).is_none(),
+            "M3: rotating operator_token_file MUST invalidate existing session cookies"
+        );
+        let (new_cookie, new_proof) = op_rot.login(rotated_op_token).unwrap();
+        assert!(op_rot.check_session(&new_cookie).is_some());
+
+        // Succeeding logout persists before publishing and survives restart.
+        op_rot.logout(&new_proof).await.unwrap();
+        assert!(op_rot.check_session(&new_cookie).is_none());
+    }
+    let (_, op_after, _) = fix.open();
+    assert!(op_after.check_session(&cookie).is_none());
+}
+
+#[tokio::test]
+async fn fresh_l3_same_issuer_relogin_drops_stale_refresh_orphan_without_rfc7009() {
+    let (as_st, _) = spawn_mock_as().await;
+    let (up_st, up_addr) = spawn_mock_upstream().await;
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
+    let (dp, op, shutdown) = fix.open();
+    let (_, proof) = op.login(OP_TOKEN).unwrap();
+    let id = CredentialId::from_str("oauth").unwrap();
+
+    // Login #1 -> acc-2, ref-2.
+    complete_dcr_login(&op, &proof, &as_st, &id).await;
+
+    // Pause an in-flight refresh for acc-2 / ref-2.
+    as_st.hold_refresh.store(true, Ordering::SeqCst);
+    *up_st.reject_first_token.lock().unwrap() = Some("acc-2".into());
+    let dp_clone = dp.clone();
+    let req_task = tokio::spawn(async move { dp_clone.handle(authed_get("/svc/race")).await });
+    as_st.refresh_entered.notified().await;
+
+    // While refresh is paused, complete a SAME-ISSUER re-login #2 -> acc-4, ref-4!
+    complete_dcr_login(&op, &proof, &as_st, &id).await;
+
+    // Release paused stale-epoch refresh -> unified exit filter MUST silently drop it (0 RFC 7009 hits)!
+    as_st.hold_refresh.store(false, Ordering::SeqCst);
+    as_st.refresh_release.notify_waiters();
+    let _ = req_task.await.unwrap();
+    shutdown.drain(Duration::from_secs(5)).await;
+
+    assert!(
+        as_st.revoked_tokens.lock().unwrap().is_empty(),
+        "L3: stale-epoch refresh orphan after same-issuer re-login must NOT hit RFC 7009: {:?}",
+        as_st.revoked_tokens.lock().unwrap()
+    );
+    assert_eq!(
+        op.status(&proof).credentials[0].state,
+        CredentialStateKind::Active
+    );
+}
+
+#[tokio::test]
+async fn fresh_m2_unreserved_pct_canonicalization_enforces_nested_route_acl_e2e() {
+    let (_, up_addr) = spawn_mock_upstream().await;
+    let tmp = TempDir::new().unwrap();
+    let sec = tmp.path().join("sec");
+    fs::create_dir_all(&sec).unwrap();
+    let user_tok = "user-scoped-client-token-0123456789abcd";
+    let admin_tok = "admin-all-client-token-0123456789abcdef";
+    fs::write(sec.join("vault.key"), [0x66u8; 32]).unwrap();
+    fs::write(sec.join("user.tok"), user_tok).unwrap();
+    fs::write(sec.join("admin.tok"), admin_tok).unwrap();
+    fs::write(sec.join("api.key"), "static-secret-key").unwrap();
+
+    let cfg = format!(
+        r#"
+[server]
+proxy_listen = "127.0.0.1:18290"
+ui_listen = "127.0.0.1:18292"
+
+[storage]
+dir = "{vault}"
+key_file = "{key}"
+
+[ui]
+public_base_url = "http://127.0.0.1:18292"
+allow_unauthenticated = true
+
+[clients.user]
+token_file = "{user}"
+routes = ["/api"]
+
+[clients.admin]
+token_file = "{admin}"
+routes = ["*"]
+
+[credentials.api]
+type = "static"
+token_file = "{api}"
+
+[routes."/api"]
+credential = "api"
+upstream = "http://{up_addr}/api"
+
+[routes."/api/admin"]
+credential = "api"
+upstream = "http://{up_addr}/admin"
+"#,
+        vault = tmp.path().join("vault").display(),
+        key = sec.join("vault.key").display(),
+        user = sec.join("user.tok").display(),
+        admin = sec.join("admin.tok").display(),
+        api = sec.join("api.key").display(),
+    );
+    let spec: Spec<Parsed> = toml::from_str(&cfg).unwrap();
+    let (dp, _, _) = open(spec, None).unwrap();
+
+    let mk_req = |tok: &str, uri: &str| {
+        Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(empty_body())
+            .unwrap()
+    };
+
+    // User allowed only `/api` MUST get 403 Forbidden on `/api/%61dmin/x` (canonicalized to `/api/admin/x`).
+    let r_bypass = dp.handle(mk_req(user_tok, "/api/%61dmin/x")).await;
+    assert_eq!(r_bypass.status(), StatusCode::FORBIDDEN);
+
+    // Admin reaches `/admin/x` with canonicalized path.
+    let (st, _, body) = resp_json(dp.handle(mk_req(admin_tok, "/api/%61dmin/x")).await).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["path"], "/admin/x");
 }

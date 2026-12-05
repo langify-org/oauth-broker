@@ -198,14 +198,12 @@ impl Chain {
             other => (other, Displaced::default()),
         }
     }
-    /// Atomically installs `(iss, g)`.
+    /// Atomically installs `(iss, g)`, returning any superseded grant in `Displaced`.
     ///
-    /// Same-grant-scope re-login drops any superseded grant silently without RFC 7009
-    /// revocation (RFC 7009 §2.1 allows grant-scoped revocation, e.g. Google, which would
-    /// invalidate the newly minted grant). Cross-issuer switches return it in `Displaced`.
+    /// RFC 7009 §2.1 same-grant-scope filtering is enforced centrally at `Slot::step`'s exit.
     pub(crate) fn rebase_grant(self, iss: Arc<Issuer>, g: Grant) -> (Self, Displaced) {
         let d = match self {
-            Self::Granted(oi, og) if !oi.same_grant_scope(&iss) => Displaced::from_grant(oi, og),
+            Self::Granted(oi, og) => Displaced::from_grant(oi, og),
             _ => Displaced::default(),
         };
         (Self::Granted(iss, g), d)
@@ -463,15 +461,15 @@ impl VaultStore {
         .await
         .map_err(|e| SealedError::Join(e.to_string()))?
     }
-    pub(crate) async fn save_session_epoch(&self, epoch: u64) -> Result<(), SealedError> {
+    pub(crate) async fn bump_and_save_session_epoch(&self) -> Result<u64, SealedError> {
         let inner = Arc::clone(&self.0);
         tokio::task::spawn_blocking(move || {
             let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
-            if epoch <= g.snap.session_epoch {
-                return Ok(());
-            }
             let prev_epoch = g.snap.session_epoch;
-            g.snap.session_epoch = epoch;
+            let next_epoch = prev_epoch
+                .checked_add(1)
+                .ok_or_else(|| SealedError::Json("session_epoch overflow".into()))?;
+            g.snap.session_epoch = next_epoch;
             let res = {
                 let VaultInner { file, snap, .. } = &mut *g;
                 file.save(snap)
@@ -480,7 +478,7 @@ impl VaultStore {
                 g.snap.session_epoch = prev_epoch;
                 return Err(err);
             }
-            Ok(())
+            Ok(next_epoch)
         })
         .await
         .map_err(|e| SealedError::Join(e.to_string()))?
@@ -541,9 +539,10 @@ mod tests {
             .unwrap();
         let (c, d0) = c.rebase_grant(Arc::clone(&i1), grant("a1", Some("r1")));
         assert!(d0.0.is_empty());
-        // Same-grant-scope re-login drops superseded grant silently (RFC 7009 §2.1 protection).
+        // rebase_grant unconditionally conserves any superseded grant in Displaced
+        // (RFC 7009 same-grant-scope filtering lives centrally in Slot::step's exit filter).
         let (c, d_same) = c.rebase_grant(Arc::clone(&i1), grant("a1b", Some("r1b")));
-        assert!(d_same.0.is_empty());
+        assert_eq!(d_same.0.len(), 2);
         let c = c.install_initial_stage12(Arc::clone(&i2)).unwrap_err();
         assert_eq!(c.endpoints().unwrap(), &i1.endpoints);
         // Cross-issuer switch returns superseded grant in Displaced for RFC 7009 revocation.
@@ -664,7 +663,7 @@ mod tests {
             .await
             .unwrap());
 
-        // Force save failure via symlinked tmp file -> save_record & save_session_epoch MUST rollback!
+        // Force save failure via symlinked tmp file -> save_record & bump_and_save_session_epoch MUST rollback!
         let decoy = tmp.path().join("decoy");
         fs::write(&decoy, b"x").unwrap();
         let tmp_file = dir.join("state.sealed.tmp");
@@ -680,7 +679,7 @@ mod tests {
             )
             .await
             .is_err());
-        assert!(store.save_session_epoch(2).await.is_err());
+        assert!(store.bump_and_save_session_epoch().await.is_err());
         {
             let g = store.0.lock().unwrap();
             assert!(!g.last_written.contains_key(&a));
@@ -702,8 +701,12 @@ mod tests {
         drop(store);
 
         let (store2, _, sepoch, chains) =
-            VaultStore::open(dir, &key, &bindings, Instant::now(), 100).unwrap();
-        assert_eq!(sepoch, 1, "failed save_session_epoch must roll back");
+            VaultStore::open(dir.clone(), &key, &bindings, Instant::now(), 100).unwrap();
+        assert_eq!(
+            sepoch, 1,
+            "failed bump_and_save_session_epoch must roll back"
+        );
+        assert_eq!(store2.bump_and_save_session_epoch().await.unwrap(), 2);
         assert!(
             chains.get(&a).unwrap().grant().is_none(),
             "failed save_record must not leak into subsequent saves"
@@ -728,6 +731,10 @@ mod tests {
             )
             .await
             .unwrap());
+        drop(store2);
+        let (_, _, sepoch2, _) =
+            VaultStore::open(dir, &key, &bindings, Instant::now(), 100).unwrap();
+        assert_eq!(sepoch2, 2);
     }
 
     #[test]
