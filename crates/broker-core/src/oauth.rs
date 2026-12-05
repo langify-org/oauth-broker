@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::chain::{Displaced, PinnedEndpoints, RegisteredClient};
 use crate::lifecycle::{OAuthTokens, RefreshHttpOutcome};
-use crate::outbound::{OutboundClient, OutboundError};
+use crate::outbound::{OutboundClient, OutboundError, RevokeAttempt};
 use crate::refined::{clamp_token_lifetime_secs, OutboundUrl};
 use crate::secret::{
     random_urlsafe, Access, Client, ExposeWitness, Pkce, Refresh, Secret, SecretError,
@@ -405,23 +405,57 @@ async fn post_token<'a>(
         .await
 }
 
+/// What the broker actually KNOWS about the provider-side state of displaced tokens.
+///
+/// Forgetting a token locally and the provider invalidating it are two different facts;
+/// only the second deserves the word "revoked". Variants are ordered from most to least
+/// reassuring so several attempts fold with `max` and the weakest observation wins.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RemoteRevocation {
+    /// No token was displaced, so there was nothing to revoke.
+    NothingToRevoke,
+    /// The provider acknowledged every displaced token (RFC 7009 2xx).
+    Confirmed,
+    /// The issuer publishes no revocation endpoint: the tokens are forgotten locally but
+    /// remain valid at the provider until they expire or are revoked in its own console.
+    NoEndpoint,
+    /// At least one revocation could not be confirmed (request failed, was rejected, or
+    /// covers a token still in flight). Treat the tokens as live at the provider.
+    Unconfirmed,
+}
+
+impl From<RevokeAttempt> for RemoteRevocation {
+    fn from(a: RevokeAttempt) -> Self {
+        match a {
+            RevokeAttempt::Acknowledged => Self::Confirmed,
+            RevokeAttempt::NoEndpoint => Self::NoEndpoint,
+            RevokeAttempt::Failed => Self::Unconfirmed,
+        }
+    }
+}
+
 pub(crate) async fn revoke_displaced(
     out: &OutboundClient,
     d: Displaced,
     static_cid: Option<&str>,
     sec: Option<&Secret<Client>>,
-) {
+) -> RemoteRevocation {
+    let mut outcome = RemoteRevocation::NothingToRevoke;
     for item in d.0 {
-        if let Some(cid) = item
+        let cid = item
             .issuer
             .registration
             .as_ref()
             .map(|r| r.client_id.as_str())
-            .or(static_cid)
-        {
-            out.post_revoke_best_effort(&item, cid, sec).await;
-        }
+            .or(static_cid);
+        let attempt = match cid {
+            Some(cid) => out.post_revoke(&item, cid, sec).await.into(),
+            None => RemoteRevocation::Unconfirmed,
+        };
+        outcome = outcome.max(attempt);
     }
+    outcome
 }
 
 pub(crate) struct PastedCallback {
@@ -566,6 +600,15 @@ mod tests {
         assert_eq!(
             parse_token(StatusCode::OK, &body_zero).unwrap().expires_in,
             Some(1)
+        );
+        // Folding revocation attempts: the weakest observation always wins.
+        use RemoteRevocation as R;
+        assert_eq!(R::NothingToRevoke.max(R::Confirmed), R::Confirmed);
+        assert_eq!(R::Confirmed.max(R::NoEndpoint), R::NoEndpoint);
+        assert_eq!(R::NoEndpoint.max(R::Unconfirmed), R::Unconfirmed);
+        assert_eq!(
+            R::from(RevokeAttempt::Failed).max(R::Confirmed),
+            R::Unconfirmed
         );
         let sub = OutboundUrl::from_str("https://idp.example.com/tenant").unwrap();
         assert!(

@@ -5,6 +5,7 @@ use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Form, Query, State};
@@ -15,7 +16,7 @@ use axum::{Json, Router};
 use broker_core::{open, CredentialId};
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use oauth_broker::{config, proxy, ui};
+use oauth_broker::{config, proxy, serve, ui};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
@@ -244,21 +245,28 @@ fn parse_http_head(head: &[u8]) -> (u16, Vec<(String, String)>) {
     (status, headers)
 }
 
-async fn send_raw_http1(addr: SocketAddr, raw_req: &[u8]) -> RawHttpResp {
-    let stream = TcpStream::connect(addr).await.unwrap();
-    write_all_tcp(&stream, raw_req).await;
-
-    let mut resp_bytes = Vec::new();
+/// Reads until the peer closes the connection (a reset counts as closed).
+async fn read_until_closed(stream: &TcpStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
         stream.readable().await.unwrap();
         match stream.try_read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => resp_bytes.extend_from_slice(&buf[..n]),
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
             Err(e) => panic!("tcp read failed: {e}"),
         }
     }
+    bytes
+}
+
+async fn send_raw_http1(addr: SocketAddr, raw_req: &[u8]) -> RawHttpResp {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    write_all_tcp(&stream, raw_req).await;
+
+    let resp_bytes = read_until_closed(&stream).await;
     let split = resp_bytes
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -306,7 +314,7 @@ async fn send_http1(
 fn assert_security_headers(resp: &RawHttpResp, is_https: bool) {
     assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(resp.header("x-frame-options"), Some("DENY"));
-    assert_eq!(resp.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(resp.header("referrer-policy"), Some("same-origin"));
     assert_eq!(resp.header("cache-control"), Some("no-store"));
     let csp = resp.header("content-security-policy").expect("CSP header");
     assert!(csp.contains("default-src 'none'"));
@@ -370,6 +378,7 @@ struct MockAsState {
     next_tok: Arc<AtomicUsize>,
     dcr_hits: Arc<AtomicUsize>,
     reject_exchange: Arc<AtomicBool>,
+    fail_revoke: Arc<AtomicBool>,
 }
 
 impl MockAsState {
@@ -381,6 +390,7 @@ impl MockAsState {
             next_tok: Arc::new(AtomicUsize::new(1)),
             dcr_hits: Arc::new(AtomicUsize::new(0)),
             reject_exchange: Arc::new(AtomicBool::new(false)),
+            fail_revoke: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -470,6 +480,9 @@ async fn spawn_mock_as() -> (String, MockAsState) {
             "/revoke",
             post(
                 |State(st): State<MockAsState>, Form(form): Form<BTreeMap<String, String>>| async move {
+                    if st.fail_revoke.load(Ordering::SeqCst) {
+                        return StatusCode::SERVICE_UNAVAILABLE;
+                    }
                     if let Some(tok) = form.get("token") {
                         st.revoked_tokens.lock().unwrap().push(tok.clone());
                     }
@@ -736,12 +749,12 @@ fn cli_check_offline_and_online_validation() {
 }
 
 // -----------------------------------------------------------------------------
-// Test 2: UI Host/Origin/Sec-Fetch-Site CSRF, Multi-Cookie Shadowing,
-//         /api/status Bearer Rate-Limiting (429) + Non-DoS, POST /logout M3
+// Test 2: UI Host guard, request provenance (Sec-Fetch-Site / Origin), no failure
+//         limiter, cookie scope + 12 h lifetime, multi-cookie shadowing, POST /logout M3
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
-async fn ui_security_guards_cookie_shadowing_rate_limit_and_logout_revocation() {
+async fn ui_security_guards_cookie_shadowing_and_logout_revocation() {
     let dir = TestDir::new("ui-sec");
     let creds = dir.path().join("creds");
     let vault = dir.path().join("vault");
@@ -798,41 +811,105 @@ async fn ui_security_guards_cookie_shadowing_rate_limit_and_logout_revocation() 
     assert_eq!(r_443.status, 200);
     assert_security_headers(&r_443, true);
 
-    // 3. POST CSRF checks: missing Origin, wrong Origin, cross-site Sec-Fetch-Site -> 403!
-    let form = format!("token={OPERATOR_TOKEN}");
-    for (label, hdrs) in [
+    // 3. Provenance of state-changing requests. `Sec-Fetch-Site` decides when the browser
+    //    sends it; `Origin` is only the fallback. A wrong token makes "passed the guard"
+    //    observable as 401 (not 403) without minting sessions.
+    const OURS: &str = "https://auth.example.com";
+    const FOREIGN: &str = "https://evil.example.com";
+    type Headers = &'static [(&'static str, &'static str)];
+    let csrf_cases: [(&str, Headers, bool); 14] = [
         (
-            "missing Origin",
-            vec![
-                ("Host", "auth.example.com"),
-                ("Content-Type", "application/x-www-form-urlencoded"),
-            ],
+            "browser, same-origin form post",
+            &[("Origin", OURS), ("Sec-Fetch-Site", "same-origin")],
+            true,
         ),
         (
-            "wrong Origin",
-            vec![
-                ("Host", "auth.example.com"),
-                ("Origin", "https://evil.example.com"),
-                ("Content-Type", "application/x-www-form-urlencoded"),
-            ],
+            // What Chromium really sends when the page's referrer policy is `no-referrer`:
+            // the exact request the old Origin-must-match rule turned away.
+            "browser, same-origin form post with Origin serialised as null",
+            &[("Origin", "null"), ("Sec-Fetch-Site", "same-origin")],
+            true,
         ),
         (
-            "cross-site Sec-Fetch-Site",
-            vec![
-                ("Host", "auth.example.com"),
-                ("Origin", "https://auth.example.com"),
-                ("Sec-Fetch-Site", "cross-site"),
-                ("Content-Type", "application/x-www-form-urlencoded"),
-            ],
+            "browser, same-origin without Origin",
+            &[("Sec-Fetch-Site", "same-origin")],
+            true,
         ),
-    ] {
-        let r = send_http1(ui_addr, "POST", "/login", &hdrs, form.as_bytes()).await;
-        assert_eq!(r.status, 403, "CSRF check failed for {label}");
+        (
+            "no Fetch Metadata, matching Origin",
+            &[("Origin", OURS)],
+            true,
+        ),
+        ("neither header", &[], false),
+        (
+            "no Fetch Metadata, Origin null",
+            &[("Origin", "null")],
+            false,
+        ),
+        (
+            "no Fetch Metadata, foreign Origin",
+            &[("Origin", FOREIGN)],
+            false,
+        ),
+        (
+            "cross-site",
+            &[("Origin", OURS), ("Sec-Fetch-Site", "cross-site")],
+            false,
+        ),
+        (
+            "same-site sibling",
+            &[("Origin", OURS), ("Sec-Fetch-Site", "same-site")],
+            false,
+        ),
+        (
+            "user-initiated",
+            &[("Origin", OURS), ("Sec-Fetch-Site", "none")],
+            false,
+        ),
+        (
+            "cross-site with Origin null",
+            &[("Origin", "null"), ("Sec-Fetch-Site", "cross-site")],
+            false,
+        ),
+        (
+            "contradictory: same-origin but foreign Origin",
+            &[("Origin", FOREIGN), ("Sec-Fetch-Site", "same-origin")],
+            false,
+        ),
+        (
+            "repeated Sec-Fetch-Site",
+            &[
+                ("Origin", OURS),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            false,
+        ),
+        (
+            "repeated Origin",
+            &[
+                ("Origin", OURS),
+                ("Origin", OURS),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            false,
+        ),
+    ];
+    for (label, provenance, accepted) in csrf_cases {
+        let mut hdrs = vec![
+            ("Host", "auth.example.com"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ];
+        hdrs.extend_from_slice(provenance);
+        let r = send_http1(ui_addr, "POST", "/login", &hdrs, b"token=not-the-token").await;
+        let want = if accepted { 401 } else { 403 };
+        assert_eq!(r.status, want, "CSRF verdict for: {label}");
         assert_security_headers(&r, true);
     }
 
-    // 4. /api/status Bearer rate-limiting (10 x 401 -> 429) + non-DoS valid operator token!
-    for i in 0..10 {
+    // 4. No failure limiter: wrong tokens are always 401 (never 429), and the real token
+    //    keeps working no matter how many guesses an anonymous peer has sent.
+    for i in 0..30 {
         let r = send_http1(
             ui_addr,
             "GET",
@@ -846,23 +923,8 @@ async fn ui_security_guards_cookie_shadowing_rate_limit_and_logout_revocation() 
         .await;
         assert_eq!(r.status, 401, "attempt {i} should be 401");
         assert_eq!(r.header("www-authenticate"), Some("Bearer"));
+        assert!(r.header("retry-after").is_none());
     }
-    let r_429 = send_http1(
-        ui_addr,
-        "GET",
-        "/api/status",
-        &[
-            ("Host", "auth.example.com"),
-            ("Authorization", "Bearer wrong-operator-token"),
-        ],
-        b"",
-    )
-    .await;
-    assert_eq!(r_429.status, 429);
-    assert_eq!(r_429.json()["error"], "rate_limited");
-    assert_security_headers(&r_429, true);
-
-    // Valid operator Bearer STILL succeeds despite brute-force spam (non-DoS AuthGate)!
     let valid_bearer = format!("Bearer {OPERATOR_TOKEN}");
     let r_ok = send_http1(
         ui_addr,
@@ -878,7 +940,9 @@ async fn ui_security_guards_cookie_shadowing_rate_limit_and_logout_revocation() 
     assert_eq!(r_ok.status, 200);
     assert_eq!(r_ok.json()["credentials"].as_array().unwrap().len(), 3);
 
-    // 5. Valid POST /login STILL succeeds despite prior failed Bearer attempts!
+    // 5. Valid POST /login succeeds; the cookie is host-wide only because this UI owns the
+    //    whole origin, and it lives for SESSION_TTL_SECS (12 h), not for a month.
+    let form = format!("token={OPERATOR_TOKEN}");
     let r_login = send_http1(
         ui_addr,
         "POST",
@@ -899,8 +963,9 @@ async fn ui_security_guards_cookie_shadowing_rate_limit_and_logout_revocation() 
         .expect("session cookie");
     assert!(set_ck.contains("HttpOnly"));
     assert!(set_ck.contains("SameSite=Lax"));
-    assert!(set_ck.contains("Path=/"));
-    assert!(set_ck.contains("Max-Age=2592000"));
+    assert!(set_ck.contains("Path=/;"));
+    assert_eq!(broker_core::SESSION_TTL_SECS, 12 * 3600);
+    assert!(set_ck.contains("Max-Age=43200"));
     assert!(set_ck.contains("Secure"));
     let valid_val = r_login.set_cookie_value(cookie_name).unwrap();
 
@@ -971,7 +1036,7 @@ async fn ui_security_guards_cookie_shadowing_rate_limit_and_logout_revocation() 
     assert_eq!(r_logout.status, 303);
     assert_eq!(r_logout.header("location"), Some("/login"));
     let clear_ck = r_logout.set_cookie_header(cookie_name).unwrap();
-    assert!(clear_ck.contains("Max-Age=0"));
+    assert!(clear_ck.contains("Max-Age=0") && clear_ck.contains("Path=/;"));
 
     // Replaying the old session cookie MUST now be rejected immediately!
     let old_ck = format!("{cookie_name}={valid_val}");
@@ -1020,7 +1085,14 @@ async fn ui_subpath_public_base_url_and_unauthenticated_mode() {
     );
     let spec = config::parse_spec_str(&toml_str).unwrap();
     let (_, operator, _) = open(spec, Some(&creds)).unwrap();
+    // Under a subpath the cookies are path-scoped, which `__Host-` forbids: `__Secure-`.
     let cookie_name = operator.ui_config().session_cookie_name;
+    assert_eq!(cookie_name, "__Secure-broker_session");
+    assert_eq!(
+        operator.ui_config().flow_cookie_name,
+        "__Secure-broker_flow"
+    );
+    assert_eq!(operator.ui_config().cookie_path, "/broker");
 
     let ui_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ui_addr = ui_listener.local_addr().unwrap();
@@ -1073,6 +1145,11 @@ async fn ui_subpath_public_base_url_and_unauthenticated_mode() {
     .await;
     assert_eq!(r_post.status, 303);
     assert_eq!(r_post.header("location"), Some("/broker/"));
+    let set_ck = r_post.set_cookie_header(cookie_name).unwrap();
+    assert!(
+        set_ck.contains("Path=/broker;") && set_ck.contains("Secure"),
+        "session cookie must not be sent to sibling apps on the origin: {set_ck}"
+    );
     let ck = format!(
         "{cookie_name}={}",
         r_post.set_cookie_value(cookie_name).unwrap()
@@ -1121,6 +1198,8 @@ async fn ui_subpath_public_base_url_and_unauthenticated_mode() {
     .await;
     assert_eq!(r_lo.status, 303);
     assert_eq!(r_lo.header("location"), Some("/broker/login"));
+    let clear_ck = r_lo.set_cookie_header(cookie_name).unwrap();
+    assert!(clear_ck.contains("Max-Age=0") && clear_ck.contains("Path=/broker;"));
     let r_revoked = send_http1(
         ui_addr,
         "GET",
@@ -1163,6 +1242,122 @@ async fn ui_subpath_public_base_url_and_unauthenticated_mode() {
         .contains("Unauthenticated UI mode is enabled"));
     let r_u_api = send_http1(u_addr, "GET", "/api/status", &[], b"").await;
     assert_eq!(r_u_api.status, 200);
+}
+
+// -----------------------------------------------------------------------------
+// Test 3b: A peer that has authenticated nothing cannot hold a connection open
+// -----------------------------------------------------------------------------
+
+/// The production accept loop (`serve::serve`, not `axum::serve`) drops connections that
+/// do not deliver a complete request head in time — silent ones and trickling ones alike —
+/// while serving ordinary and keep-alive requests, and it drains on shutdown.
+#[tokio::test]
+async fn serve_bounds_how_long_a_connection_may_withhold_its_request_head() {
+    const HEAD_TIMEOUT: Duration = Duration::from_millis(300);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let app = Router::new().route("/healthz", get(|| async { "ok" }));
+    let server = tokio::spawn(serve::serve(listener, app, stopped, HEAD_TIMEOUT));
+
+    let r = send_http1(addr, "GET", "/healthz", &[], b"").await;
+    assert_eq!((r.status, r.body_str()), (200, "ok"));
+
+    // Two requests on one connection: the deadline is per request head, not per connection.
+    let keep_alive = TcpStream::connect(addr).await.unwrap();
+    write_all_tcp(&keep_alive, b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    tokio::time::sleep(HEAD_TIMEOUT / 2).await;
+    write_all_tcp(
+        &keep_alive,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let both = String::from_utf8(read_until_closed(&keep_alive).await).unwrap();
+    assert_eq!(both.matches("HTTP/1.1 200 OK").count(), 2, "{both}");
+
+    for (label, partial) in [
+        ("silent", &b""[..]),
+        (
+            "unfinished head",
+            b"GET /healthz HTTP/1.1\r\nHost: x\r\nX-Slow: ",
+        ),
+    ] {
+        let stalled = TcpStream::connect(addr).await.unwrap();
+        write_all_tcp(&stalled, partial).await;
+        let started = Instant::now();
+        let reply = tokio::time::timeout(Duration::from_secs(10), read_until_closed(&stalled))
+            .await
+            .unwrap_or_else(|_| panic!("{label} connection was never closed"));
+        assert!(
+            started.elapsed() >= HEAD_TIMEOUT / 2,
+            "{label}: closed before the deadline"
+        );
+        assert!(
+            !String::from_utf8_lossy(&reply).contains("200 OK"),
+            "{label}: must not be served"
+        );
+    }
+
+    // Shutdown stops accepting and returns once in-flight connections are done.
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("serve must return after shutdown")
+        .unwrap()
+        .unwrap();
+    assert!(TcpStream::connect(addr).await.is_err());
+}
+
+/// UI form bodies are read up front under a deadline, so a request that passed the Host and
+/// CSRF guards but never finishes its body is answered 408 instead of waiting forever.
+#[tokio::test(start_paused = true)]
+async fn ui_does_not_wait_forever_for_a_form_body() {
+    let dir = TestDir::new("ui-slow-body");
+    let creds = dir.path().join("creds");
+    populate_creds(&creds);
+    let ui_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ui_addr = ui_listener.local_addr().unwrap();
+    let toml_str = build_toml(
+        &dir.path().join("vault"),
+        &format!("http://{ui_addr}"),
+        "https://idp.example.com",
+        "https://api.example.com",
+        None,
+        16,
+        false,
+    );
+    let (_, operator, _) = open(config::parse_spec_str(&toml_str).unwrap(), Some(&creds)).unwrap();
+    tokio::spawn(async move {
+        axum::serve(ui_listener, ui::router(operator))
+            .await
+            .unwrap();
+    });
+
+    let head = format!(
+        "POST /login HTTP/1.1\r\nHost: {ui_addr}\r\nOrigin: http://{ui_addr}\r\n\
+         Sec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: 4096\r\nConnection: close\r\n\r\ntoken="
+    );
+    // The clock is paused: it only reaches the deadline because the server armed one.
+    let r = send_raw_http1(ui_addr, head.as_bytes()).await;
+    assert_eq!(r.status, 408);
+    assert_security_headers(&r, false);
+
+    // Oversized bodies are refused outright rather than buffered.
+    let big = vec![b'a'; 300 * 1024];
+    let r_big = send_http1(
+        ui_addr,
+        "POST",
+        "/login",
+        &[
+            ("Origin", &format!("http://{ui_addr}")),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        &big,
+    )
+    .await;
+    assert_eq!(r_big.status, 413);
 }
 
 // -----------------------------------------------------------------------------
@@ -1641,6 +1836,72 @@ async fn real_tcp_e2e_proxy_and_ui_flows() {
     .await;
     assert_eq!(r_after_rev.status, 503);
     assert_eq!(r_after_rev.json()["error"], "needs_login");
+
+    // 14. The UI says "revoked" only when the provider confirmed it. Each other outcome has
+    //     its own redirect code and its own wording, as a warning rather than a success.
+    let dashboard = |notice: &'static str| {
+        let (path, cookies) = (format!("/?notice={notice}"), sess_ck.clone());
+        let host = ui_host.clone();
+        async move {
+            let r = send_http1(
+                ui_addr,
+                "GET",
+                &path,
+                &[("Host", &host), ("Cookie", &cookies)],
+                b"",
+            )
+            .await;
+            assert_eq!(r.status, 200);
+            r.body_str().to_owned()
+        }
+    };
+    let revoke = |cred: &'static str| {
+        let (path, cookies) = (format!("/auth/revoke/{cred}"), sess_ck.clone());
+        let (host, origin) = (ui_host.clone(), ui_origin.clone());
+        async move {
+            let hdrs = [
+                ("Host", host.as_str()),
+                ("Origin", origin.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("Cookie", cookies.as_str()),
+            ];
+            let r = send_http1(ui_addr, "POST", &path, &hdrs, b"").await;
+            assert_eq!(r.status, 303);
+            r.header("location").unwrap().to_owned()
+        }
+    };
+    let confirmed = dashboard("revoked").await;
+    assert!(confirmed.contains(r#"class="banner ok""#));
+    assert!(confirmed.contains("the provider confirmed the revocation"));
+
+    // Provider's revocation endpoint is down: the grant is still dropped locally, but the
+    // operator is told the tokens may live on. (dcr_svc has been connected since step 8.)
+    as_st.fail_revoke.store(true, Ordering::SeqCst);
+    as_st.revoked_tokens.lock().unwrap().clear();
+    assert_eq!(revoke("dcr_svc").await, "/?notice=revoke-unconfirmed");
+    assert!(as_st.revoked_tokens.lock().unwrap().is_empty());
+    let unconfirmed = dashboard("revoke-unconfirmed").await;
+    assert!(unconfirmed.contains(r#"class="banner warn""#));
+    assert!(unconfirmed.contains("did not confirm the revocation"));
+    assert!(!unconfirmed.contains("Credential revoked"));
+    let r_dcr_after = send_http1(
+        proxy_addr,
+        "GET",
+        "/oauth/ping",
+        &[("Authorization", &auth_hdr)],
+        b"",
+    )
+    .await;
+    assert_eq!(r_dcr_after.status, 503);
+    assert_eq!(r_dcr_after.json()["error"], "needs_login");
+
+    // Nothing left to revoke: say so instead of claiming a revocation.
+    as_st.fail_revoke.store(false, Ordering::SeqCst);
+    assert_eq!(revoke("dcr_svc").await, "/?notice=cleared");
+    assert!(dashboard("cleared").await.contains("nothing to revoke"));
+    let local_only = dashboard("revoked-locally").await;
+    assert!(local_only.contains(r#"class="banner warn""#));
+    assert!(local_only.contains("advertises no revocation endpoint"));
 
     // Sanity check CredentialId::from_str is used properly.
     assert!(CredentialId::from_str("manual_svc").is_ok());

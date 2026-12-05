@@ -7,12 +7,12 @@
 ## CLI リファレンス
 
 どちらのサブコマンドも `-c, --config <PATH>` を受け取り、省略時は `OAUTH_BROKER_CONFIG` を参照します。
-ログレベルは `RUST_LOG` で制御します（既定: `info`）。
+ログレベルは `RUST_LOG` で制御します（既定: `info`）。セキュリティ上意味のあるイベントは `oauth_broker::audit` ターゲットに出力されます（[監査ログ](#監査ログ)を参照）。`RUST_LOG=warn,oauth_broker::audit=info` とすると、ほぼ監査ログだけを残せます。
 相対パスのシークレットファイルは、設定されていれば `$CREDENTIALS_DIRECTORY`（systemd `LoadCredential=`）基準で解決されます。
 
 | コマンド | フラグ | 動作 |
 |---|---|---|
-| `oauth-broker serve` | `-c, --config <PATH>` | `broker-core` 内でシークレット読込と AEAD Vault 開封を行い、`SIGINT`/`SIGTERM` まで両リスナーを実行（HTTP 停止待機 10 秒、続けて `ShutdownHandle::drain` で進行中リフレッシュ完了を最大 15 秒待機）。 |
+| `oauth-broker serve` | `-c, --config <PATH>` | `broker-core` 内でシークレット読込と AEAD Vault 開封を行い、`SIGINT`/`SIGTERM` まで両リスナーを実行（HTTP 停止待機 10 秒、続けて `ShutdownHandle::drain` で進行中リフレッシュ完了を最大 15 秒待機）。リスナーは平文 HTTP/1.1 で、完全なリクエストヘッダを 30 秒以内に送らない接続（初回リクエスト・keep-alive のアイドル中とも）は切断します。設定がデプロイ上の前提に依拠している場合（全インターフェース待受の `proxy_listen`、非ループバックの `ui_listen`、サブパスの `public_base_url`）は起動時に警告を出します。 |
 | `oauth-broker check` | `-c, --config <PATH>`, `--offline` | TOML を `Spec<Parsed>` へ直接デシリアライズして不変条件を検証。`--offline` なしの場合は `vault.lock` を取得せず `Spec::check_secret_files` で `storage.dir`（存在時）・Vault 鍵形式・運用者／クライアントトークン（32 バイト以上・クライアント重複禁止）・各シークレットファイル可読性（64 KiB 以下）を非破壊で確認。 |
 
 ```bash
@@ -38,8 +38,8 @@ oauth-broker serve             # proxy_listen と ui_listen を起動
 
 | フィールド | 型 | 既定値 | 制約 |
 |---|---|---|---|
-| `proxy_listen` | `SocketAddr` | `"127.0.0.1:8090"` | `ui_listen` と異なるアドレス |
-| `ui_listen` | `SocketAddr` | `"127.0.0.1:8092"` | `proxy_listen` と異なるアドレス |
+| `proxy_listen` | `SocketAddr` | `"127.0.0.1:8090"` | `ui_listen` と異なるアドレス。平文 HTTP のため、ループバックかプライベートオーバーレイのアドレスに束縛すること |
+| `ui_listen` | `SocketAddr` | `"127.0.0.1:8092"` | `proxy_listen` と異なるアドレス。平文 HTTP のため、ループバックのまま TLS 終端プロキシの背後に置くこと |
 | `refresh_margin_secs` | 整数 | `300` | 先行リフレッシュ猶予秒数（`>= 1`、上限 `lifetime / 2`） |
 | `pending_auth_ttl_secs` | 整数 | `600` | 認可待ち `state`/PKCE の有効秒数（`30..=3600`） |
 | `connect_timeout_secs` | 整数 | `10` | 上流 TCP/TLS 接続タイムアウト秒数（`>= 1`） |
@@ -60,9 +60,9 @@ oauth-broker serve             # proxy_listen と ui_listen を起動
 
 | フィールド | 型 | 既定値 | 制約 |
 |---|---|---|---|
-| `public_base_url` | `PublicBaseUrl` | *(必須)* | `https://` またはループバック IP の `http://`（`http://localhost`・クエリ・フラグメント不可）。サブパス（例: `https://auth.example.com/broker`）指定時は UI をその配下にマウントし、`/healthz` はルート・サブパス双方で応答 |
+| `public_base_url` | `PublicBaseUrl` | *(必須)* | `https://` またはループバック IP の `http://`（`http://localhost`・クエリ・フラグメント不可）。サブパス（例: `https://auth.example.com/broker`）指定時は UI をその配下にマウントし、`/healthz` はルート・サブパス双方で応答。UI には専用のホスト名を割り当てること（Cookie はホスト単位のため、同じホスト名の別サービスはポートが違ってもセッション Cookie を受け取り、サブパスではさらに同一オリジンの全アプリケーションを信頼することになる） |
 | `title` | 文字列 | `"OAuth Broker"` | 空白のみ不可 |
-| `operator_token_file` | `SecretPath` | — | `allow_unauthenticated = true` と排他（`32` バイト以上。ファイル更新後の再起動で全既存セッション Cookie を自動失効） |
+| `operator_token_file` | `SecretPath` | — | `allow_unauthenticated = true` と排他（`32` バイト以上。ブローカーが検査できるのは長さだけなので、`openssl rand -base64 48` などの CSPRNG で生成すること。ファイル更新後の再起動で全既存セッション Cookie を自動失効） |
 | `allow_unauthenticated` | 真偽値 | `false` | `operator_token_file` と排他（`server.ui_listen` がループバック **かつ** `ui.public_base_url` がループバック HTTP `http://127.0.0.1...` / `http://[::1]...` の場合のみ許可） |
 
 ### `[clients.<name>]`
@@ -71,8 +71,8 @@ oauth-broker serve             # proxy_listen と ui_listen を起動
 
 | フィールド | 型 | 既定値 | 制約 |
 |---|---|---|---|
-| `token_file` | `SecretPath` | *(必須)* | 受信プロキシ Bearer トークン（`32` バイト以上、クライアント間の重複トークンは起動時に拒否） |
-| `routes` | 文字列配列 | *(必須)* | `["*"]`（ワイルドカード、個別プレフィックスと併用不可）または定義済みルートプレフィックスの非空配列 |
+| `token_file` | `SecretPath` | *(必須)* | 受信プロキシ Bearer トークン（CSPRNG で生成した `32` バイト以上、クライアント間の重複トークンは起動時に拒否） |
+| `routes` | 文字列配列 | *(必須)* | `["*"]`（ワイルドカード、個別プレフィックスと併用不可）または定義済みルートプレフィックスの非空配列。不許可にするルートは実際に守れる境界であること（後述のルート規則を参照） |
 
 ### `[credentials.<id>]`
 
@@ -117,7 +117,9 @@ PKCE `S256` は常に必須で設定項目はありません。
 | `upstream` | `OutboundUrl` | *(必須)* | 転送先ベース URL（`CleanPath` 検証済み・クエリ文字列不可。末尾スラッシュとリクエスト側クエリ文字列を保持してプレフィックス置換） |
 | `extra_headers` | テーブル | `{}` | 静的・非シークレットヘッダー（`Host`・`Authorization`・`Cookie`・`Content-Length`・hop-by-hop、および対象認証情報の `InjectAs.header` と重複する名前は禁止） |
 
-`<prefix>` は `/` 始まり・末尾 `/` 不可（`"/"` 除く）・`CleanPath` 適合（RFC 3986 非予約文字の `%xx` を正規化し、`//`・`.`・`..`・`%2e%2e`・`..;`・`\`・`%2f`・`%5c`・`%00`・`?`・`#`・空白・制御文字を拒否）とし、予約済み `/healthz`（および配下）とは重複できません。非ドットのマトリクスパラメータ（例: `;v=1`）はそのまま保持されるため、上流がパスセグメントのマトリクスパラメータを除去する環境では入れ子ルートプレフィックスのみに ACL 隔離を依存させないでください。
+`<prefix>` は `/` 始まり・末尾 `/` 不可（`"/"` 除く）・`CleanPath` 適合（RFC 3986 非予約文字の `%xx` を正規化し、`//`・`.`・`..`・`%2e%2e`・`..;`・`\`・`%2f`・`%5c`・`%00`・`?`・`#`・空白・制御文字を拒否）とし、予約済み `/healthz`（および配下）とは重複できません。非ドットのマトリクスパラメータ（例: `;v=1`）はそのまま保持されます。
+
+**ルート許可リストが分けるもの。** ルートを許可されたクライアントは、そのルートの資格情報が注入された状態で、上流が受け付けるあらゆるメソッド・プレフィックス配下のパス・クエリ・ヘッダーを送れます。権限の境界は資格情報自体のスコープであり、リクエストヘッダーをそのまま返す上流は資格情報も返してしまいます。したがって許可リストが分けられるのは**権限の主体**（資格情報と上流オリジン）であって、同一主体の内側のパスではありません。どの綴りが同じパスを指すか（`/Admin`、`/admin;v=1`、予約文字エスケープ）を決めるのは上流だからです。`Spec::validate` は、クライアントがルート `P` を許可されルート `Q` を不許可とされているのに、`Q` が転送するものをすべて `P` 経由で転送できる設定（同一資格情報・同一上流オリジン、`Q` の上流パスが `P` の配下、`P` が固定して `Q` が持たない `extra_headers` がない）を拒否します。`Q` も許可するか、`Q` に別の資格情報を割り当ててください。
 
 ### 完全な `config.toml` 例
 
@@ -179,16 +181,54 @@ upstream = "https://api.example.com/v1"
 | リスナー | エンドポイント | 認証・保護 | 動作 |
 |---|---|---|---|
 | `proxy_listen` | `GET /healthz` | なし | `200 OK` JSON `{"status":"ok"}` |
-| `proxy_listen` | `/*` | ルーティング前クライアント Bearer + ルート許可リスト | ストリーミング転送（`401` 受信認証のみ、`400` 不正 `CleanPath`、`403` 権限外、`404` 未一致ルート、`405` `TRACE`/`CONNECT`、`304` 透過、`503` 未ログイン／ストリーム更新中／同時上限、`502` 上流エラー／`301`–`308` リダイレクト／未回復 `401`） |
+| `proxy_listen` | `/*` | ルーティング前クライアント Bearer + ルート許可リスト | ストリーミング転送（`401` 受信認証のみ、`400` 不正 `CleanPath`、`403` 権限外、`404` 未一致ルート、`405` `TRACE`/`CONNECT`、`304` 透過、`503` 未ログイン／ストリーム更新中／同時上限、`502` 上流エラー／`301`–`308` リダイレクト／未回復 `401`）。認証済みリクエストはすべて[監査ログ](#監査ログ)に記録 |
 | `ui_listen` | `GET /healthz` | なし | `200 OK` JSON `{"status":"ok"}` |
-| `ui_listen` | `GET /api/status` | `Host` +（セッション Cookie、先照合 `AuthGate` 経由の運用者 Bearer、または無認証ループバック） | `200 OK` シークレット抜き JSON（制限超過時 `429` + `Retry-After: 60`、`credentials[]`: `id`・`kind`・`routes`・`state`・`expires_at`・`has_refresh_token`・`has_dcr_registration`・`pinned_endpoints`・`last_error`・`backoff_active`・`manual_paste`） |
-| `ui_listen` | `GET /login`, `POST /login` | `Host`（`POST` は `Origin`/`Sec-Fetch-Site` 必須） | 運用者ログイン（失敗ウィンドウ判定より先に定数時間照合 + 60 秒 10 回失敗で制限）、30 日有効の失効可能セッション Cookie（HTTPS 時は `__Host-broker_session`、ループバック HTTP 時は `broker_session`）を発行 |
-| `ui_listen` | `POST /logout` | `Host` + `Origin`/`Sec-Fetch-Site` | 加算した `session_epoch` を先に Vault へ原子的に永続化してからメモリ上の `AuthGate` を更新（**すべての**既存セッションを永続的に失効）し、Vault エラー時でもブラウザ Cookie を必ず破棄（`Max-Age=0`） |
+| `ui_listen` | `GET /api/status` | `Host` +（セッション Cookie、定数時間照合の運用者 Bearer、または無認証ループバック） | `200 OK` シークレット抜き JSON（それ以外は `401`。失敗回数リミッタも `429` もなし。`credentials[]`: `id`・`kind`・`routes`・`state`・`expires_at`・`has_refresh_token`・`has_dcr_registration`・`pinned_endpoints`・`last_error`・`backoff_active`・`manual_paste`） |
+| `ui_listen` | `GET /login`, `POST /login` | `Host`（`POST` は[出所判定](#リクエスト出所の判定csrf)必須） | 運用者ログイン（定数時間照合。誤ったトークンは常に `401`）、12 時間有効の失効可能セッション Cookie（HTTPS 時は `__Host-broker_session`、HTTPS サブパス時は `Path=<サブパス>` 付き `__Secure-broker_session`、ループバック HTTP 時は `broker_session`）を発行 |
+| `ui_listen` | `POST /logout` | `Host` + 出所判定 | 加算した `session_epoch` を先に Vault へ原子的に永続化してからメモリ上の `AuthGate` を更新（**すべての**既存セッションを永続的に失効）し、Vault エラー時でもブラウザ Cookie を必ず破棄（`Max-Age=0`） |
 | `ui_listen` | `GET /` | `Host` + ブラウザセッション | ゼロ JS の HTML ダッシュボード |
-| `ui_listen` | `POST /auth/start/{id}` | `Host` + `Origin`/`Sec-Fetch-Site` + セッション | 対話ディスカバリ・確認画面（初回／変更時）・DCR・フロー Cookie（HTTPS 時は `__Host-broker_flow`、ループバック HTTP 時は `broker_flow`、15 分 TTL・再利用時延長）発行とリダイレクト（または手動ペースト画面） |
+| `ui_listen` | `POST /auth/start/{id}` | `Host` + 出所判定 + セッション | 対話ディスカバリ・確認画面（初回／変更時）・DCR・フロー Cookie（セッション Cookie と同じ規則で `__Host-broker_flow` / `__Secure-broker_flow` / `broker_flow`、15 分 TTL・再利用時延長）発行とリダイレクト（または手動ペースト画面） |
 | `ui_listen` | `GET /auth/callback/{id}` | `Host` + セッション + フロー Cookie | OAuth 2.1 コールバック（PKCE S256・厳格 RFC 9207 `iss`・Vault 永続化） |
-| `ui_listen` | `POST /auth/paste/{id}` | `Host` + `Origin`/`Sec-Fetch-Site` + セッション + フロー Cookie | ループバック `redirect_uri` 用のコールバック URL / クエリ手動貼付 |
-| `ui_listen` | `POST /auth/revoke/{id}` | `Host` + `Origin`/`Sec-Fetch-Site` + セッション | Stage 3 グラント失効 + RFC 7009 ベストエフォート（Stage 1 エンドポイント・Stage 2 DCR 登録は保持） |
+| `ui_listen` | `POST /auth/paste/{id}` | `Host` + 出所判定 + セッション + フロー Cookie | ループバック `redirect_uri` 用のコールバック URL / クエリ手動貼付 |
+| `ui_listen` | `POST /auth/revoke/{id}` | `Host` + 出所判定 + セッション | Stage 3 グラントをローカルで消去し、RFC 7009 失効を送信して[観測した結果](#失効結果)付きでリダイレクト（Stage 1 エンドポイント・Stage 2 DCR 登録は保持） |
+
+### リクエスト出所の判定（CSRF）
+
+`GET`/`HEAD`/`OPTIONS` 以外の UI リクエストは、UI 自身のページから送られたものでなければなりません。ブラウザが `Sec-Fetch-Site` を送る場合はそれで判定し、`Origin` はフォールバックにすぎません。ブラウザは同一オリジンのリクエストでも正当に `Origin: null` を送ることがあるためです（例: `Referrer-Policy: no-referrer` のとき）。判定に落ちたリクエストは `403` です。UI のフォーム本文は `256 KiB` 以下で、10 秒以内に届く必要があります（`413` / `408`）。
+
+| `Sec-Fetch-Site` | `Origin` | 判定 |
+|---|---|---|
+| `same-origin` | `public_base_url` のオリジン、`null`、またはなし | 受理 |
+| `same-origin` | それ以外のオリジン | 拒否（矛盾） |
+| それ以外の値 | — | 拒否 |
+| なし | `public_base_url` のオリジン | 受理（`curl` など Fetch Metadata を送らないクライアント） |
+| なし | `null`、なし、またはそれ以外のオリジン | 拒否 |
+
+どちらかのヘッダーが重複している場合や非 ASCII の場合は拒否します。`Host` 検証はこれより先に行われ、DNS リバインディングを防ぐのはそちらです。
+
+### 失効結果
+
+`POST /auth/revoke/{id}` は、ブローカーと Vault からグラントを必ず削除します。プロバイダ側で何が起きたかは別に報告し、成功として表示するのは 1 行目だけです。
+
+| リダイレクト先 | `RemoteRevocation` | 意味 |
+|---|---|---|
+| `/?notice=revoked` | `Confirmed` | プロバイダがすべての失効リクエストを受理した |
+| `/?notice=cleared` | `NothingToRevoke` | 保存済みトークンがなかった |
+| `/?notice=revoked-locally` | `NoEndpoint` | プロバイダが失効エンドポイントを公開していない。トークンは期限までプロバイダ側で有効なままの可能性がある |
+| `/?notice=revoke-unconfirmed` | `Unconfirmed` | リクエストが失敗または拒否された、あるいはリフレッシュ実行中だった。トークンは生きているものとして扱い、プロバイダ側の設定画面でグラントを失効させること |
+
+### 監査ログ
+
+ターゲットは `oauth_broker::audit` で、他のログと同じ出力先（systemd 配下ではジャーナル）に書かれます。
+
+| レベル | イベント | フィールド |
+|---|---|---|
+| `INFO` | `proxy request`（認証済みリクエストごとに 1 行） | `client`・`method`・`path`（クエリなし）・`status`・`elapsed_ms`、ルート確定後は `route`・`credential` |
+| `INFO` | 運用者のログイン／ログアウト／認可開始／資格情報の接続／資格情報の失効 | `credential`、失効時は加えて `remote` と `vault_persisted` |
+| `WARN` | 運用者認証の失敗（最大で毎秒 1 行） | `via`（`login` または `bearer`） |
+| `WARN` | 旧トークンのプロバイダ側失効を確認できなかった | `credential`・`outcome` |
+
+クライアント認証前に拒否したリクエストは `DEBUG` にのみ記録します。トークン・ヘッダー値・クエリ文字列は記録しません。
 
 ## NixOS モジュール
 
@@ -205,6 +245,8 @@ Flake 出力: `nixosModules.default`（`package` を自動設定）、`nixosModu
 | `services.oauth-broker.encryptedCredentials` | `attrsOf path` | `{}` | 認証情報名 → ホストパスのマップ（`LoadCredentialEncrypted=` 出力） |
 | `services.oauth-broker.openFirewall` | bool | `false` | `proxy_listen` の TCP ポートのみ開放（`ui_listen` は非開放。Tailnet／ループバック束縛と `false` の併用を推奨） |
 | `services.oauth-broker.settings` | RFC 42 TOML | `{}` | `/etc/oauth-broker/config.toml` へ出力するフリーフォーム TOML（`storage.dir` 既定値は `"${stateDir}/vault"`） |
+
+監査ターゲットを含むログはジャーナルに出力されます: `journalctl -u oauth-broker`。
 
 モジュールの保護機能：
 

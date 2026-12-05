@@ -1,10 +1,25 @@
-//! Zero-JS Maud operator Web UI, fail-closed Host + Origin/Sec-Fetch-Site CSRF
-//! enforcement, vault-backed revocable HMAC sessions, flow-cookie-bound OAuth
-//! flows, subpath `public_base_url` mounting, and `/api/status`.
+//! Zero-JS Maud operator Web UI and `/api/status`.
+//!
+//! Every guard here leans on a browser behaviour, so each is written against the behaviour
+//! browsers actually have rather than the one that would be convenient:
+//!
+//! - **Host** is checked first, fail-closed. It is what defeats DNS rebinding, where the
+//!   attacker's page *is* same-origin as far as the browser can tell.
+//! - **Provenance of state-changing requests** is taken from `Sec-Fetch-Site`, which the
+//!   browser sets and page script cannot. `Origin` is only the fallback for clients that
+//!   send no Fetch Metadata: browsers legitimately serialise it as `null` on same-origin
+//!   requests (e.g. under `Referrer-Policy: no-referrer`), so demanding an exact match
+//!   locks out real operators. The verdict table is on `valid_post_csrf`.
+//! - **Cookies** are scoped by host — never by port — so the UI assumes a hostname of its
+//!   own. Names, prefixes and `Path` come from `UiPublicInfo`; the lifetime is
+//!   [`SESSION_TTL_SECS`], which the core also enforces when verifying.
+//! - **Revocation** reports what the provider confirmed, not what was attempted.
 
 use std::future::Future;
 use std::str::FromStr;
+use std::time::Duration;
 
+use axum::body::{to_bytes, Body};
 use axum::extract::{Form, Path, Query, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode};
@@ -15,7 +30,7 @@ use axum::{Json, Router};
 use broker_core::{
     parse_endpoints_fingerprint_hex, BeginOutcome, CredentialId, CredentialStateKind,
     CredentialStatus, EndpointsSummary, FlowBinding, LoginError, Operator, OperatorError,
-    SessionProof, UiPublicInfo,
+    RemoteRevocation, SessionProof, UiPublicInfo, SESSION_TTL_SECS,
 };
 use bytes::Bytes;
 use maud::{html, Markup, DOCTYPE};
@@ -24,8 +39,11 @@ use serde_json::json;
 
 const CSP_HTTPS: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'";
 const CSP_HTTP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http:; frame-ancestors 'none'; base-uri 'none'";
-const SESSION_MAX_AGE_SECS: u64 = 2_592_000;
 const FLOW_MAX_AGE_SECS: u64 = 900;
+/// Every UI request body is a small form. Reading it up front, bounded in size and time,
+/// keeps a peer that has passed no check yet from parking a request behind a slow body.
+const MAX_FORM_BYTES: usize = 256 * 1024;
+const FORM_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct UiState {
@@ -55,6 +73,18 @@ impl UiState {
     fn cfg(&self) -> &UiPublicInfo {
         self.operator.ui_config()
     }
+    /// Appends a `Set-Cookie` scoped the way `UiPublicInfo` prescribes (`Max-Age=0` clears).
+    fn with_cookie(&self, mut resp: Response, name: &str, val: &str, max_age: u64) -> Response {
+        let cfg = self.cfg();
+        let secure = if cfg.is_https { "; Secure" } else { "" };
+        let hdr = HeaderValue::from_str(&format!(
+            "{name}={val}; HttpOnly; SameSite=Lax; Path={}; Max-Age={max_age}{secure}",
+            cfg.cookie_path
+        ))
+        .expect("valid cookie header");
+        resp.headers_mut().append(header::SET_COOKIE, hdr);
+        resp
+    }
     fn session_cookie_proof(&self, headers: &HeaderMap) -> Option<SessionProof> {
         matching_cookies(headers, self.cfg().session_cookie_name)
             .find_map(|v| self.operator.check_session(v))
@@ -63,6 +93,9 @@ impl UiState {
         self.operator
             .unauthenticated_proof()
             .or_else(|| self.session_cookie_proof(headers))
+    }
+    fn notice(&self, notice: Notice) -> Response {
+        see_other(&self.path(&format!("/?notice={}", notice.code())))
     }
     fn err_page(&self, status: StatusCode, msg: &str) -> Response {
         let body = html! {
@@ -130,7 +163,9 @@ async fn security_headers(State(is_https): State<bool>, req: Request, next: Next
     for (k, v) in [
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::X_FRAME_OPTIONS, "DENY"),
-        (header::REFERRER_POLICY, "no-referrer"),
+        // Not `no-referrer`: that policy makes browsers send `Origin: null` on same-origin
+        // POSTs. `same-origin` keeps the referrer away from every other site just the same.
+        (header::REFERRER_POLICY, "same-origin"),
         (header::CACHE_CONTROL, "no-store"),
         (header::CONTENT_SECURITY_POLICY, csp),
     ] {
@@ -154,7 +189,13 @@ async fn host_and_csrf_guard(State(state): State<UiState>, req: Request, next: N
             "CSRF check failed: invalid or missing Origin / Sec-Fetch-Site",
         );
     }
-    next.run(req).await
+    let (parts, body) = req.into_parts();
+    let body = match tokio::time::timeout(FORM_READ_TIMEOUT, to_bytes(body, MAX_FORM_BYTES)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return plain_err(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+        Err(_) => return plain_err(StatusCode::REQUEST_TIMEOUT, "request body not received"),
+    };
+    next.run(Request::from_parts(parts, Body::from(body))).await
 }
 
 fn valid_host(headers: &HeaderMap, expected: &str, is_https: bool) -> bool {
@@ -175,20 +216,42 @@ fn valid_host(headers: &HeaderMap, expected: &str, is_https: bool) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case(expected))
 }
 
+/// Decides whether a state-changing request was issued by the operator UI itself.
+///
+/// | `Sec-Fetch-Site` | `Origin`                    | verdict |
+/// |------------------|-----------------------------|---------|
+/// | `same-origin`    | ours, `null`, or absent     | accept  |
+/// | `same-origin`    | any other origin            | reject (contradictory) |
+/// | any other value  | —                           | reject  |
+/// | absent           | ours                        | accept (pre-Fetch-Metadata browser, CLI) |
+/// | absent           | `null`, absent, or foreign  | reject  |
+///
+/// Repeated or non-text values of either header reject. `Origin: null` is never sufficient
+/// on its own — sandboxed frames and cross-origin redirects produce it too — but it is
+/// compatible with a same-origin verdict from Fetch Metadata.
 fn valid_post_csrf(headers: &HeaderMap, expected_origin: &str) -> bool {
-    if !single_header_str(headers, &header::ORIGIN)
-        .is_some_and(|o| o.eq_ignore_ascii_case(expected_origin))
-    {
+    let Ok(origin) = at_most_one(headers, &header::ORIGIN) else {
         return false;
+    };
+    let ours = origin.is_some_and(|o| o.eq_ignore_ascii_case(expected_origin));
+    match at_most_one(headers, &HeaderName::from_static("sec-fetch-site")) {
+        Ok(Some(site)) => {
+            site.eq_ignore_ascii_case("same-origin")
+                && (ours || matches!(origin, None | Some("null")))
+        }
+        Ok(None) => ours,
+        Err(()) => false,
     }
-    let sfs = HeaderName::from_static("sec-fetch-site");
-    let mut it = headers.get_all(&sfs).iter();
+}
+
+/// The header's value if it occurs once, `None` if it is absent, `Err` if it is repeated or
+/// not visible ASCII (ambiguous input never passes a guard).
+fn at_most_one<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Result<Option<&'a str>, ()> {
+    let mut it = headers.get_all(name).iter();
     match (it.next(), it.next()) {
-        (None, _) => true,
-        (Some(v), None) => v
-            .to_str()
-            .is_ok_and(|s| s.eq_ignore_ascii_case("same-origin")),
-        (Some(_), Some(_)) => false,
+        (None, _) => Ok(None),
+        (Some(v), None) => v.to_str().map(Some).map_err(drop),
+        (Some(_), Some(_)) => Err(()),
     }
 }
 
@@ -220,22 +283,6 @@ fn looks_like_flow_token(s: &str) -> bool {
     s.len() == 43
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-fn with_cookie(
-    mut resp: Response,
-    name: &str,
-    val: &str,
-    max_age: u64,
-    is_https: bool,
-) -> Response {
-    let secure = if is_https { "; Secure" } else { "" };
-    let hdr = HeaderValue::from_str(&format!(
-        "{name}={val}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure}"
-    ))
-    .expect("valid cookie header");
-    resp.headers_mut().append(header::SET_COOKIE, hdr);
-    resp
 }
 
 async fn try_flow_cookies<F, Fut>(
@@ -291,16 +338,8 @@ async fn api_status(State(state): State<UiState>, headers: HeaderMap) -> Respons
         return Json(state.operator.status(&session)).into_response();
     }
     if let Some(tok) = bearer_token(&headers) {
-        match state.operator.check_operator_bearer(tok) {
-            Ok(session) => return Json(state.operator.status(&session)).into_response(),
-            Err(LoginError::RateLimited) => {
-                return json_resp(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    (header::RETRY_AFTER, "60"),
-                    "rate_limited",
-                );
-            }
-            Err(LoginError::InvalidToken | LoginError::UnauthenticatedMode) => {}
+        if let Ok(session) = state.operator.check_operator_bearer(tok) {
+            return Json(state.operator.status(&session)).into_response();
         }
     }
     json_resp(
@@ -328,23 +367,12 @@ async fn login_post(State(state): State<UiState>, Form(form): Form<LoginForm>) -
         return see_other(&state.path("/"));
     }
     match state.operator.login(&form.token) {
-        Ok((val, _)) => {
-            let r = see_other(&state.path("/"));
-            with_cookie(
-                r,
-                cfg.session_cookie_name,
-                &val,
-                SESSION_MAX_AGE_SECS,
-                cfg.is_https,
-            )
-        }
-        Err(LoginError::RateLimited) => {
-            let msg = "Too many failed login attempts. Please wait a minute and try again.";
-            html_resp(
-                StatusCode::TOO_MANY_REQUESTS,
-                render_login(&state, Some(msg)),
-            )
-        }
+        Ok((val, _)) => state.with_cookie(
+            see_other(&state.path("/")),
+            cfg.session_cookie_name,
+            &val,
+            SESSION_TTL_SECS,
+        ),
         Err(LoginError::InvalidToken) => html_resp(
             StatusCode::UNAUTHORIZED,
             render_login(&state, Some("Invalid operator token.")),
@@ -359,20 +387,14 @@ async fn logout_post(State(state): State<UiState>, headers: HeaderMap) -> Respon
         if let Some(session) = state.session_cookie_proof(&headers) {
             if let Err(err) = state.operator.logout(&session).await {
                 tracing::warn!(error = %err, "failed to persist logout session epoch");
-                return with_cookie(
-                    state.op_err(err),
-                    cfg.session_cookie_name,
-                    "",
-                    0,
-                    cfg.is_https,
-                );
+                return state.with_cookie(state.op_err(err), cfg.session_cookie_name, "", 0);
             }
         }
         see_other(&state.path("/login"))
     } else {
         see_other(&state.path("/"))
     };
-    with_cookie(resp, cfg.session_cookie_name, "", 0, cfg.is_https)
+    state.with_cookie(resp, cfg.session_cookie_name, "", 0)
 }
 
 #[derive(Deserialize, Default)]
@@ -389,11 +411,7 @@ async fn dashboard(
     let Some(session) = state.browser_session(&headers) else {
         return see_other(&state.path("/login"));
     };
-    let notice = match query.notice.as_deref() {
-        Some("connected") => Some("Credential connected successfully."),
-        Some("revoked") => Some("Credential revoked."),
-        _ => None,
-    };
+    let notice = query.notice.as_deref().and_then(Notice::from_code);
     let report = state.operator.status(&session);
     html_resp(
         StatusCode::OK,
@@ -463,13 +481,7 @@ async fn auth_start(
         ),
     };
     // Always re-emit Set-Cookie with fresh Max-Age=900 (refreshes aging flow cookies).
-    Ok(with_cookie(
-        resp,
-        cfg.flow_cookie_name,
-        &flow_raw,
-        FLOW_MAX_AGE_SECS,
-        cfg.is_https,
-    ))
+    Ok(state.with_cookie(resp, cfg.flow_cookie_name, &flow_raw, FLOW_MAX_AGE_SECS))
 }
 
 #[derive(Deserialize, Default)]
@@ -509,7 +521,7 @@ async fn auth_callback(
     })
     .await?
     .map_err(|e| state.op_err(e))?;
-    Ok(see_other(&state.path("/?notice=connected")))
+    Ok(state.notice(Notice::Connected))
 }
 
 #[derive(Deserialize)]
@@ -530,7 +542,7 @@ async fn auth_paste(
     })
     .await?;
     match res {
-        Ok(()) => Ok(see_other(&state.path("/?notice=connected"))),
+        Ok(()) => Ok(state.notice(Notice::Connected)),
         Err(err) if is_retryable_paste_error(&err) => Ok(html_resp(
             StatusCode::BAD_REQUEST,
             render_manual_paste(&state, &cred_id, None, Some(&err.to_string())),
@@ -555,12 +567,66 @@ async fn auth_revoke(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let (session, cred_id) = state.require_cred(&headers, &raw_id)?;
-    state
+    let remote = state
         .operator
         .revoke(&session, &cred_id)
         .await
         .map_err(|e| state.op_err(e))?;
-    Ok(see_other(&state.path("/?notice=revoked")))
+    Ok(state.notice(Notice::Revoke(remote)))
+}
+
+/// Outcome banners for the dashboard, carried across the post/redirect/get hop as a code.
+///
+/// A revoke always forgets the grant locally; what differs is what the provider confirmed.
+/// Each [`RemoteRevocation`] gets its own wording so the UI never claims more than happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Notice {
+    Connected,
+    Revoke(RemoteRevocation),
+}
+
+impl Notice {
+    const ALL: [Self; 5] = [
+        Self::Connected,
+        Self::Revoke(RemoteRevocation::Confirmed),
+        Self::Revoke(RemoteRevocation::NothingToRevoke),
+        Self::Revoke(RemoteRevocation::NoEndpoint),
+        Self::Revoke(RemoteRevocation::Unconfirmed),
+    ];
+    fn code(self) -> &'static str {
+        match self {
+            Self::Connected => "connected",
+            Self::Revoke(RemoteRevocation::Confirmed) => "revoked",
+            Self::Revoke(RemoteRevocation::NothingToRevoke) => "cleared",
+            Self::Revoke(RemoteRevocation::NoEndpoint) => "revoked-locally",
+            Self::Revoke(RemoteRevocation::Unconfirmed) => "revoke-unconfirmed",
+        }
+    }
+    fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|n| n.code() == code)
+    }
+    /// `(banner class, text)`. Anything short of a provider-confirmed revocation is a warning.
+    fn banner(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Connected => ("banner ok", "Credential connected successfully."),
+            Self::Revoke(RemoteRevocation::Confirmed) => (
+                "banner ok",
+                "Credential revoked: the provider confirmed the revocation and the broker deleted its copy.",
+            ),
+            Self::Revoke(RemoteRevocation::NothingToRevoke) => (
+                "banner ok",
+                "Credential cleared. The broker held no tokens for it, so there was nothing to revoke.",
+            ),
+            Self::Revoke(RemoteRevocation::NoEndpoint) => (
+                "banner warn",
+                "Removed from this broker only. The provider advertises no revocation endpoint, so the tokens may stay valid there until they expire. Revoke the grant in the provider's own settings to be sure.",
+            ),
+            Self::Revoke(RemoteRevocation::Unconfirmed) => (
+                "banner warn",
+                "Removed from this broker, but the provider did not confirm the revocation (details are in the broker log). The tokens may still be valid there. Revoke the grant in the provider's own settings.",
+            ),
+        }
+    }
 }
 
 fn html_resp(status: StatusCode, markup: Markup) -> Response {
@@ -650,7 +716,7 @@ fn render_login(state: &UiState, error: Option<&str>) -> Markup {
     )
 }
 
-fn render_dashboard(state: &UiState, creds: &[CredentialStatus], notice: Option<&str>) -> Markup {
+fn render_dashboard(state: &UiState, creds: &[CredentialStatus], notice: Option<Notice>) -> Markup {
     let cfg = state.cfg();
     page(
         &cfg.title,
@@ -662,7 +728,7 @@ fn render_dashboard(state: &UiState, creds: &[CredentialStatus], notice: Option<
             @if cfg.is_unauthenticated {
                 div class="banner warn" { strong { "Warning: " } "Unauthenticated UI mode is enabled (loopback only). Anyone with local access can manage OAuth credentials." }
             }
-            @if let Some(msg) = notice { div class="banner ok" { (msg) } }
+            @if let Some((class, msg)) = notice.map(Notice::banner) { div class=(class) { (msg) } }
             @for cred in creds { (render_credential_card(state, cred)) }
         },
     )

@@ -886,6 +886,8 @@ dependencies = [
  "clap",
  "http",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "maud",
  "serde",
  "serde_json",

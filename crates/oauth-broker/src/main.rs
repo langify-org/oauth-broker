@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use broker_core::UiPublicInfo;
 use clap::{Parser, Subcommand};
 use oauth_broker::config::{self, CliError};
-use oauth_broker::{proxy, ui};
+use oauth_broker::{proxy, serve, ui};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -83,15 +84,51 @@ type ServerTask = tokio::task::JoinHandle<std::io::Result<()>>;
 fn spawn_server(
     listener: TcpListener,
     router: axum::Router,
-    mut rx: watch::Receiver<bool>,
+    rx: watch::Receiver<bool>,
 ) -> ServerTask {
-    tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = rx.wait_for(|&s| s).await;
-            })
-            .await
-    })
+    tokio::spawn(serve::serve(
+        listener,
+        router,
+        rx,
+        serve::HEADER_READ_TIMEOUT,
+    ))
+}
+
+/// Says out loud, at startup, which deployment assumptions this configuration leans on.
+///
+/// The broker serves plain HTTP, never caps inbound connections, and shares its UI cookies
+/// with whatever else lives on the UI's hostname. None of that is checkable from the
+/// inside, so the least it can do is not stay silent when the configuration makes one of
+/// those assumptions load-bearing (Tier 3 in `docs/architecture.md`).
+fn warn_about_exposure(proxy_listen: SocketAddr, ui_listen: SocketAddr, ui: &UiPublicInfo) {
+    if proxy_listen.ip().is_unspecified() {
+        tracing::warn!(
+            %proxy_listen,
+            "proxy listens on every interface over plain HTTP: client tokens and proxied \
+             traffic are readable on any network that can reach it. Bind a loopback or \
+             private-overlay address, or make sure a firewall restricts the port"
+        );
+    } else if !proxy_listen.ip().is_loopback() {
+        tracing::info!(
+            %proxy_listen,
+            "proxy listens on a non-loopback address over plain HTTP; encryption and \
+             reachability are left to the network (e.g. a private overlay)"
+        );
+    }
+    if !ui_listen.ip().is_loopback() {
+        tracing::warn!(
+            %ui_listen,
+            "operator UI listens on a non-loopback address over plain HTTP; it is meant to \
+             sit behind a TLS-terminating reverse proxy on the same host"
+        );
+    }
+    if !ui.public_base_url.base_path().is_empty() {
+        tracing::warn!(
+            public_base_url = %ui.public_base_url,
+            "operator UI is mounted under a subpath: every other application on this origin \
+             can act as the operator. Prefer a dedicated hostname"
+        );
+    }
 }
 
 async fn run_serve(config_path: PathBuf) -> Result<(), CliError> {
@@ -110,6 +147,8 @@ async fn run_serve(config_path: PathBuf) -> Result<(), CliError> {
             "UI authentication is DISABLED (allow_unauthenticated = true); ensure ui_listen remains loopback-only"
         );
     }
+
+    warn_about_exposure(proxy_listen, ui_listen, &ui_cfg);
 
     let proxy_listener = bind(proxy_listen, "proxy").await?;
     let ui_listener = bind(ui_listen, "UI").await?;
