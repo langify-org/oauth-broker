@@ -24,7 +24,10 @@ let
   uiCfg = attrsOr (cfg.settings.ui or null);
   storageDir = storageCfg.dir or "${cfg.stateDir}/vault";
   stateDirNorm = normAbsPath cfg.stateDir;
-  isUnderVarLib = lib.hasPrefix "/var/lib/" stateDirNorm && stateDirNorm != "/var/lib";
+  storageDirNorm = normAbsPath storageDir;
+  isUnderVarLib = p: lib.hasPrefix "/var/lib/" p && p != "/var/lib";
+  stateDirs = lib.unique (lib.concatMap (p: lib.optional (isUnderVarLib p) (lib.removePrefix "/var/lib/" p)) [ stateDirNorm storageDirNorm ]);
+  needsTmpfilesOrder = !(isUnderVarLib stateDirNorm && isUnderVarLib storageDirNorm);
   keyFile = storageCfg.key_file or null;
   credPaths = cfg.credentials // cfg.encryptedCredentials;
   resolvedKeyFile = if builtins.isString keyFile && !(lib.hasPrefix "/" keyFile) && builtins.hasAttr keyFile credPaths then credPaths.${keyFile} else keyFile;
@@ -102,8 +105,8 @@ in
     systemd.services.oauth-broker = {
       description = "OAuth 2.1 Token Broker daemon";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
+      after = [ "network-online.target" ] ++ lib.optional needsTmpfilesOrder "systemd-tmpfiles-setup.service";
+      wants = [ "network-online.target" ] ++ lib.optional needsTmpfilesOrder "systemd-tmpfiles-setup.service";
       restartTriggers = [ configFile ];
 
       serviceConfig = {
@@ -111,24 +114,31 @@ in
         ExecStart = "${lib.getExe cfg.package} serve --config /etc/oauth-broker/config.toml";
         User = cfg.user;
         Group = cfg.group;
-        StateDirectory = lib.mkIf isUnderVarLib (lib.removePrefix "/var/lib/" stateDirNorm);
-        StateDirectoryMode = lib.mkIf isUnderVarLib "0700";
+        StateDirectory = lib.mkIf (stateDirs != [ ]) (lib.concatStringsSep " " stateDirs);
+        StateDirectoryMode = lib.mkIf (stateDirs != [ ]) "0700";
         LoadCredential = lib.mkIf (cfg.credentials != { }) (lib.mapAttrsToList (n: p: "${n}:${p}") cfg.credentials);
         LoadCredentialEncrypted = lib.mkIf (cfg.encryptedCredentials != { }) (lib.mapAttrsToList (n: p: "${n}:${p}") cfg.encryptedCredentials);
-        ReadWritePaths = [ storageDir ];
+        ReadWritePaths = [ "-${storageDir}" ];
         UMask = "0077";
         Restart = "on-failure";
         RestartSec = 3;
+        # Core security hardening (not mkDefault so overrides require explicit intent).
+        MemorySwapMax = 0;
+        LimitCORE = 0;
+        NoNewPrivileges = true;
+        CapabilityBoundingSet = "";
+        AmbientCapabilities = "";
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+        SystemCallArchitectures = "native";
       } // lib.mapAttrs (_: lib.mkDefault) {
-        LimitCORE = 0; ProtectProc = "invisible"; ProcSubset = "pid"; NoNewPrivileges = true;
         PrivateTmp = true; PrivateDevices = true; ProtectSystem = "strict"; ProtectHome = true;
         ProtectKernelTunables = true; ProtectKernelModules = true; ProtectKernelLogs = true;
         ProtectControlGroups = true; ProtectClock = true; ProtectHostname = true;
         RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
         RestrictNamespaces = true; RestrictRealtime = true; RestrictSUIDSGID = true;
-        LockPersonality = true; MemoryDenyWriteExecute = true; SystemCallArchitectures = "native";
+        LockPersonality = true; MemoryDenyWriteExecute = true;
         SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
-        CapabilityBoundingSet = ""; AmbientCapabilities = "";
       };
     };
   };

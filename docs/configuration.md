@@ -12,22 +12,22 @@ Relative secret file paths resolve against `$CREDENTIALS_DIRECTORY` (systemd `Lo
 
 | Command | Flags | Behavior |
 |---|---|---|
-| `oauth-broker serve` | `-c, --config <PATH>` | Open AEAD vault, load secrets in `broker-core`, and run `proxy_listen` + `ui_listen` until `SIGINT`/`SIGTERM` (10s drain). |
-| `oauth-broker check` | `-c, --config <PATH>`, `--offline` | Parse TOML and validate invariants; without `--offline`, also checks non-destructively that `storage.dir` (if present) is a directory and every secret file exists and is non-empty (`<= 64 KiB`) without acquiring `vault.lock`. |
+| `oauth-broker serve` | `-c, --config <PATH>` | Load secrets and open the AEAD vault inside `broker-core`, run `proxy_listen` + `ui_listen` until `SIGINT`/`SIGTERM` (10s HTTP drain, then 15s in-flight refresh drain via `ShutdownHandle::drain`). |
+| `oauth-broker check` | `-c, --config <PATH>`, `--offline` | Parse TOML directly into `Spec<Parsed>` and validate invariants; without `--offline`, also runs `Spec::check_secret_files` non-destructively (verifying `storage.dir` if present, vault key format, `>= 32B` operator/client tokens, client token uniqueness, and secret file readability `<= 64 KiB` without acquiring `vault.lock`). |
 
 ```bash
 export OAUTH_BROKER_CONFIG=/etc/oauth-broker/config.toml
 
 oauth-broker check --offline   # Build-time safe; touches zero secret files or vault
-oauth-broker check             # Preflight check including secret file presence/size
+oauth-broker check             # Preflight check including secret file presence/validity
 oauth-broker serve             # Start proxy_listen and ui_listen
 ```
 
 ## Configuration File (`config.toml`)
 
-Global rules enforced by `config.rs` and `broker_core::validate_spec`:
+Global rules enforced by `Spec<Parsed>` deserialization and `Spec::validate`:
 
-- **Strict schema (`deny_unknown_fields`)**: unknown keys anywhere fail parsing.
+- **Strict schema (`deny_unknown_fields` / `DenyUnknown`)**: unknown keys anywhere (including flattened OAuth credential tables) fail parsing.
 - **Read-only, file-based secrets**: `oauth-broker` never modifies `config.toml`; inline secrets and environment-variable secret keys do not exist. Secret files cap at `64 KiB`, trim trailing `\r`/`\n` for text tokens, and reject empty values.
 - **Identifiers**: `<name>` in `[clients.<name>]` and `<id>` in `[credentials.<id>]` must match `[a-zA-Z0-9_-]{1,64}`.
 - **Typed URLs**: `OutboundUrl` (`upstream`, `auth_server`, `resource`, explicit endpoints) allows `https://` or loopback IP literals (`http://127.0.0.1`, `http://[::1]`) and rejects `http://localhost`, userinfo, and fragments. `RedirectUrl` (`redirect_uri`) additionally allows RFC 8252 `http://localhost`.
@@ -41,9 +41,9 @@ Optional section; every field has a default.
 | `proxy_listen` | `SocketAddr` | `"127.0.0.1:8090"` | Must differ from `ui_listen` |
 | `ui_listen` | `SocketAddr` | `"127.0.0.1:8092"` | Must differ from `proxy_listen` |
 | `refresh_margin_secs` | integer | `300` | Proactive refresh window (`>= 1`, capped at `lifetime / 2`) |
-| `pending_auth_ttl_secs` | integer | `600` | Pending OAuth `state`/PKCE TTL (`>= 30`) |
+| `pending_auth_ttl_secs` | integer | `600` | Pending OAuth `state`/PKCE TTL (`30..=3600`) |
 | `connect_timeout_secs` | integer | `10` | Upstream TCP/TLS connect timeout (`>= 1`) |
-| `max_concurrent_proxy_requests` | integer | `256` | Concurrent proxy request limit (`>= 1`) |
+| `max_concurrent_proxy_requests` | integer | `256` | Concurrent proxy request limit (`>= 1`, held across SSE streams via `PermitBody`) |
 
 ### `[storage]`
 
@@ -51,7 +51,7 @@ Required section (mandatory XChaCha20-Poly1305 AEAD vault; no plaintext or memor
 
 | Field | Type | Default | Constraints |
 |---|---|---|---|
-| `dir` | path | *(required; NixOS: `"${stateDir}/vault"`)* | Non-empty path (mode `0700` directory, non-symlink) holding `state.sealed` and `vault.lock` |
+| `dir` | path | *(required; NixOS: `"${stateDir}/vault"`)* | Non-empty non-symlink directory (mode `0700`) holding `state.sealed` (`0600`, `OBV1` v2) and `vault.lock` (`0600`) |
 | `key_file` | `SecretPath` | *(required)* | Must lie strictly outside `storage.dir`; accepts 32 raw bytes, 64 hex chars, or 43/44 base64/base64url chars |
 
 ### `[ui]`
@@ -60,9 +60,9 @@ Required section (fail-closed authentication).
 
 | Field | Type | Default | Constraints |
 |---|---|---|---|
-| `public_base_url` | `PublicBaseUrl` | *(required)* | `https://` or loopback IP `http://` (no `http://localhost`, query, or fragment) |
+| `public_base_url` | `PublicBaseUrl` | *(required)* | `https://` or loopback IP `http://` (no `http://localhost`, query, or fragment); optional clean subpath (e.g. `https://auth.example.com/broker`) mounts the UI at that subpath while keeping `/healthz` at root and subpath |
 | `title` | string | `"OAuth Broker"` | Must not be blank |
-| `operator_token_file` | `SecretPath` | — | XOR with `allow_unauthenticated = true`; token must be `>= 16` bytes |
+| `operator_token_file` | `SecretPath` | — | XOR with `allow_unauthenticated = true`; token must be `>= 32` bytes |
 | `allow_unauthenticated` | bool | `false` | XOR with `operator_token_file`; permitted **only** when `server.ui_listen` is loopback |
 
 ### `[clients.<name>]`
@@ -71,12 +71,13 @@ Required non-empty map defining authenticated proxy clients and least-privilege 
 
 | Field | Type | Default | Constraints |
 |---|---|---|---|
-| `token_file` | `SecretPath` | *(required)* | Inbound proxy Bearer token (`>= 32` bytes) |
+| `token_file` | `SecretPath` | *(required)* | Inbound proxy Bearer token (`>= 32` bytes; duplicate tokens across clients rejected at startup) |
 | `routes` | string[] | *(required)* | Either `["*"]` (wildcard, not combinable with prefixes) or a non-empty list of configured route prefixes |
 
 ### `[credentials.<id>]`
 
 Map of upstream credentials selected by `type`: `static`, `oauth_static`, or `oauth_dcr`.
+Vault records are bound to credential configuration via `binding_hash` (SHA-256 over credential fields, effective `redirect_uri`, and `extra_auth_params`); changing those fields invalidates stale cached state for that credential while preserving unrelated records on disk.
 
 #### `type = "static"`
 
@@ -95,16 +96,16 @@ Each OAuth credential must select **exactly one** endpoint mode:
 
 1. `auth_server = "<OutboundUrl>"` — RFC 8414 / OIDC discovery on interactive login.
 2. `resource = "<OutboundUrl>"` — RFC 9728 protected-resource discovery (and RFC 8707 `resource` indicator); **forbidden** when `oauth_static` sets `client_secret_file`.
-3. Explicit endpoints — `auth_url` + `token_url` + optional `revocation_url` + optional `registration_url` (**required** for `oauth_dcr`). Serde aliases `authorization_endpoint`, `token_endpoint`, `revocation_endpoint`, and `registration_endpoint` are also accepted.
+3. Explicit endpoints — `auth_url` + `token_url` + optional `revocation_url` + optional `registration_url` (**required** for `oauth_dcr`, **forbidden** for `oauth_static`). Aliases `authorization_endpoint`, `token_endpoint`, `revocation_endpoint`, and `registration_endpoint` are also accepted.
 
 | Field | Type | Applies To | Default / Constraints |
 |---|---|---|---|
 | `client_id` | string | `oauth_static` | Required, non-blank |
 | `client_secret_file` | `SecretPath` | `oauth_static` | Optional (omit for public PKCE; forbidden with `resource`) |
 | `client_name` | string | `oauth_dcr` | Default `"oauth-broker"`, non-blank |
-| `scopes` | string[] | both | Default `[]`; no empty items or whitespace |
+| `scopes` | string[] | both | Default `[]`; no empty items, whitespace, or control chars |
 | `redirect_uri` | `RedirectUrl` | both | Default `{ui.public_base_url}/auth/callback/{id}`; setting enables manual-paste mode in UI |
-| `extra_auth_params` | table | both | Default `{}`; cannot override `response_type`, `client_id`, `redirect_uri`, `state`, `code_challenge`, `code_challenge_method`, `scope`, or `resource` |
+| `extra_auth_params` | table | both | Default `{}`; included in `binding_hash`; cannot override `response_type`, `client_id`, `redirect_uri`, `state`, `code_challenge`, `code_challenge_method`, `scope`, or `resource` |
 
 ### `[routes."<prefix>"]`
 
@@ -113,10 +114,10 @@ Required non-empty map matched longest-prefix-first on path-segment boundaries (
 | Field | Type | Default | Constraints |
 |---|---|---|---|
 | `credential` | string | *(required)* | Must match an ID in `[credentials]` |
-| `upstream` | `OutboundUrl` | *(required)* | Target base URL; matched prefix is rewritten while preserving query strings |
+| `upstream` | `OutboundUrl` | *(required)* | Target base URL (clean path); matched prefix is rewritten via `CleanPath` while preserving query strings |
 | `extra_headers` | table | `{}` | Static non-secret headers; forbids `Host`, `Authorization`, `Cookie`, `Content-Length`, hop-by-hop headers, and colliding with the credential's `InjectAs.header` |
 
-Route `<prefix>` must start with `/`, omit trailing `/` (except `"/"`), contain no `..`, `//`, `\`, `?`, `#`, whitespace, or control chars, and cannot equal or sit under `/healthz`.
+Route `<prefix>` must start with `/`, omit trailing `/` (except `"/"`), pass `CleanPath` (no `.`, `..`, `%2e%2e`, `//`, `\`, `?`, `#`, whitespace, or control chars), and cannot equal or sit under `/healthz`.
 
 ### Complete `config.toml` Example
 
@@ -173,18 +174,21 @@ upstream = "https://api.example.com/v1"
 
 ## HTTP Endpoints
 
+When `ui.public_base_url` includes a subpath (e.g. `/broker`), all UI and `/api/status` paths mount under that prefix while `/healthz` remains available at both `/healthz` and `{base_path}/healthz`.
+
 | Listener | Endpoint | Auth & Guards | Behavior |
 |---|---|---|---|
 | `proxy_listen` | `GET /healthz` | None | `200 OK` JSON `{"status":"ok"}` |
-| `proxy_listen` | `/*` | Client Bearer + route allowlist | Streaming reverse proxy (`401` inbound auth only; `403` scope; `405` `TRACE`/`CONNECT`; `503` needs login / streaming refresh; `502` upstream error/3xx/401) |
+| `proxy_listen` | `/*` | Client Bearer (checked before routing) + route allowlist | Streaming reverse proxy (`401` inbound auth only; `400` bad `CleanPath`; `403` scope; `404` unmatched route; `405` `TRACE`/`CONNECT`; `304` passed through; `503` needs login / streaming refresh / busy; `502` upstream error / `301`–`308` redirect / unrecovered `401`) |
 | `ui_listen` | `GET /healthz` | None | `200 OK` JSON `{"status":"ok"}` |
-| `ui_listen` | `GET /api/status` | `Host` + (session cookie OR operator Bearer OR unauth loopback) | `200 OK` secret-free JSON (`credentials[]` with `id`, `kind`, `routes`, `state`, `expires_at`, `has_refresh_token`, `has_dcr_registration`, `pinned_endpoints`, `last_error`, `backoff_active`, `manual_paste`) |
-| `ui_listen` | `GET /login`, `POST /login`, `POST /logout` | `Host` (+ `Origin`/`Sec-Fetch-Site` on `POST`) | Operator login (10 fails/60s rate limit) issuing 30d HMAC session cookie (`__Host-ob_session` on HTTPS) |
+| `ui_listen` | `GET /api/status` | `Host` + (session cookie OR operator Bearer via non-DoS `AuthGate` rate limiter OR unauth loopback) | `200 OK` secret-free JSON (`429` + `Retry-After: 60` if rate-limited; `credentials[]` with `id`, `kind`, `routes`, `state`, `expires_at`, `has_refresh_token`, `has_dcr_registration`, `pinned_endpoints`, `last_error`, `backoff_active`, `manual_paste`) |
+| `ui_listen` | `GET /login`, `POST /login` | `Host` (+ `Origin`/`Sec-Fetch-Site` on `POST`) | Operator login (verify-first constant-time check + 10 fails/60s rate limit) issuing 30d revocable session cookie (`__Host-broker_session` on HTTPS, `broker_session` on loopback HTTP) |
+| `ui_listen` | `POST /logout` | `Host` + `Origin`/`Sec-Fetch-Site` | Increments and persists `session_epoch` in the vault (revoking **all** active sessions immediately) and expires the browser session cookie (`Max-Age=0`) |
 | `ui_listen` | `GET /` | `Host` + browser session | Zero-JS HTML credential dashboard |
-| `ui_listen` | `POST /auth/start/{id}` | `Host` + `Origin` + session | Interactive discovery, confirmation screen (on first/changed endpoints), DCR, flow cookie + redirect or manual-paste form |
-| `ui_listen` | `GET /auth/callback/{id}` | `Host` + session + flow cookie | OAuth 2.1 callback (PKCE S256 + RFC 9207 `iss` + vault persist) |
-| `ui_listen` | `POST /auth/paste/{id}` | `Host` + `Origin` + session + flow cookie | Complete loopback `redirect_uri` flow by pasting callback URL or query |
-| `ui_listen` | `POST /auth/revoke/{id}` | `Host` + `Origin` + session | Revoke Stage 3 grant (preserves Stage 1 endpoints & Stage 2 DCR registration) |
+| `ui_listen` | `POST /auth/start/{id}` | `Host` + `Origin`/`Sec-Fetch-Site` + session | Interactive discovery, confirmation screen (on first/changed endpoints), DCR, flow cookie (`__Host-broker_flow` on HTTPS, `broker_flow` on loopback HTTP; 15m TTL refreshed on reuse) + redirect or manual-paste form |
+| `ui_listen` | `GET /auth/callback/{id}` | `Host` + session + flow cookie | OAuth 2.1 callback (PKCE S256 + strict RFC 9207 `iss` + vault persist) |
+| `ui_listen` | `POST /auth/paste/{id}` | `Host` + `Origin`/`Sec-Fetch-Site` + session + flow cookie | Complete loopback `redirect_uri` flow by pasting callback URL or query |
+| `ui_listen` | `POST /auth/revoke/{id}` | `Host` + `Origin`/`Sec-Fetch-Site` + session | Revoke Stage 3 grant + RFC 7009 best-effort (preserves Stage 1 endpoints & Stage 2 DCR registration) |
 
 ## NixOS Module
 
@@ -199,13 +203,14 @@ Flake exports: `nixosModules.default` (sets `package` automatically), `nixosModu
 | `services.oauth-broker.stateDir` | string | `"/var/lib/oauth-broker"` | Persistent state directory (`0700`, outside `/nix/store`) |
 | `services.oauth-broker.credentials` | `attrsOf path` | `{}` | Map of credential name → host path emitted as systemd `LoadCredential=` |
 | `services.oauth-broker.encryptedCredentials` | `attrsOf path` | `{}` | Map of credential name → host path emitted as `LoadCredentialEncrypted=` |
-| `services.oauth-broker.openFirewall` | bool | `false` | Open only the `proxy_listen` TCP port (never `ui_listen`) |
+| `services.oauth-broker.openFirewall` | bool | `false` | Open only the `proxy_listen` TCP port (never `ui_listen`; prefer Tailnet/loopback binding with `false`) |
 | `services.oauth-broker.settings` | RFC 42 TOML | `{}` | Freeform TOML written to `/etc/oauth-broker/config.toml` (`storage.dir` defaults to `"${stateDir}/vault"`) |
 
 Module safeguards:
 
 - **Build-time check**: runs `oauth-broker check --config ... --offline` while building `/etc/oauth-broker/config.toml`.
 - **Eval-time assertions**: rejects `/nix/store/` paths or Nix path literals on all `credentials`, `encryptedCredentials`, `stateDir`, `storage.dir`, and `*_file` keys, and blocks `storage.key_file` inside `storage.dir`.
-- **Systemd hardening**: `Type = "exec"`, `UMask = "0077"`, `0700` `tmpfiles`/`StateDirectory`, `ReadWritePaths = [ storage.dir ]`, and overridable (`lib.mkDefault`) isolation (`LimitCORE = 0`, `ProtectProc = "invisible"`, `ProtectSystem = "strict"`, `MemoryDenyWriteExecute = true`, `CapabilityBoundingSet = ""`, syscall filters).
+- **Directory ordering & namespace safety**: manages `/var/lib/*` state/vault directories via `StateDirectory=` (`0700`), orders non-`/var/lib` `stateDir`/`storage.dir` units after/wants `systemd-tmpfiles-setup.service`, and sets `ReadWritePaths = [ "-${storage.dir}" ]` so initial switches never hit `226/NAMESPACE`.
+- **Systemd hardening**: non-`mkDefault` core hardening (`MemorySwapMax = 0`, `LimitCORE = 0`, `UMask = "0077"`, `NoNewPrivileges = true`, `CapabilityBoundingSet = ""`, `AmbientCapabilities = ""`, `ProtectProc = "invisible"`, `ProcSubset = "pid"`, `SystemCallArchitectures = "native"`) plus `lib.mkDefault` container-adaptable sandboxing (`ProtectSystem = "strict"`, `ProtectHome = true`, `MemoryDenyWriteExecute = true`, `RestrictAddressFamilies`, syscall filters).
 
-See [`examples/homelab-mcp-gateway.nix`](../examples/homelab-mcp-gateway.nix) for a full multi-provider NixOS deployment example (using MCP servers as sample consumers).
+See [`examples/homelab-mcp-gateway.nix`](../examples/homelab-mcp-gateway.nix) for a full multi-provider NixOS deployment example (using MCP servers as sample consumers over a Tailnet).

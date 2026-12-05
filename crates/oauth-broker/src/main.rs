@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -10,7 +11,8 @@ use oauth_broker::{proxy, ui};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const REFRESH_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -41,7 +43,11 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
+    let res = match Cli::parse().command {
+        Command::Check { config, offline } => run_check(config, offline),
+        Command::Serve { config } => run_serve(config).await,
+    };
+    match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -50,20 +56,9 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), CliError> {
-    match cli.command {
-        Command::Check { config, offline } => run_check(config, offline),
-        Command::Serve { config } => run_serve(config).await,
-    }
-}
-
 fn run_check(config_path: PathBuf, offline: bool) -> Result<(), CliError> {
     let spec = config::load_spec(&config_path)?;
-    let creds_dir = config::credentials_directory();
-    broker_core::validate_spec(&spec, creds_dir.as_deref())?;
-    if !offline {
-        config::check_runtime_files(&spec, creds_dir.as_deref())?;
-    }
+    config::check_spec(&spec, config::credentials_directory().as_deref(), offline)?;
     let mode = if offline { "offline" } else { "online" };
     println!(
         "ok ({mode}): {} clients, {} credentials, {} routes",
@@ -74,23 +69,40 @@ fn run_check(config_path: PathBuf, offline: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+async fn bind(addr: SocketAddr, label: &str) -> Result<TcpListener, CliError> {
+    TcpListener::bind(addr)
+        .await
+        .map_err(|source| CliError::Io {
+            context: format!("bind {label} listener {addr}"),
+            source,
+        })
+}
+
+type ServerTask = tokio::task::JoinHandle<std::io::Result<()>>;
+
+fn spawn_server(
+    listener: TcpListener,
+    router: axum::Router,
+    mut rx: watch::Receiver<bool>,
+) -> ServerTask {
+    tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = rx.wait_for(|&s| s).await;
+            })
+            .await
+    })
+}
+
 async fn run_serve(config_path: PathBuf) -> Result<(), CliError> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let spec = config::load_spec(&config_path)?;
-    let creds_dir = config::credentials_directory();
-    let (proxy_listen, ui_listen, max_concurrent) = (
-        spec.server.proxy_listen,
-        spec.server.ui_listen,
-        spec.server.max_concurrent_proxy_requests,
-    );
-
-    let (dataplane, operator) = broker_core::open(spec, creds_dir.as_deref())?;
+    let (proxy_listen, ui_listen) = (spec.server.proxy_listen, spec.server.ui_listen);
+    let (dataplane, operator, shutdown_handle) =
+        broker_core::open(spec, config::credentials_directory().as_deref())?;
     let ui_cfg = operator.ui_config().clone();
     if ui_cfg.is_unauthenticated {
         tracing::warn!(
@@ -99,19 +111,8 @@ async fn run_serve(config_path: PathBuf) -> Result<(), CliError> {
         );
     }
 
-    let proxy_listener = TcpListener::bind(proxy_listen)
-        .await
-        .map_err(|source| CliError::Io {
-            context: format!("bind proxy listener {proxy_listen}"),
-            source,
-        })?;
-    let ui_listener = TcpListener::bind(ui_listen)
-        .await
-        .map_err(|source| CliError::Io {
-            context: format!("bind UI listener {ui_listen}"),
-            source,
-        })?;
-
+    let proxy_listener = bind(proxy_listen, "proxy").await?;
+    let ui_listener = bind(ui_listen, "UI").await?;
     tracing::info!(
         proxy_listen = %proxy_listen,
         ui_listen = %ui_listen,
@@ -120,67 +121,50 @@ async fn run_serve(config_path: PathBuf) -> Result<(), CliError> {
     );
 
     // Strict listener separation: Dataplane -> proxy only, Operator -> UI only.
-    let (shutdown_tx, _) = watch::channel(false);
-    let mut rx_proxy = shutdown_tx.subscribe();
-    let mut rx_ui = shutdown_tx.subscribe();
+    let (tx, _) = watch::channel(false);
+    let mut proxy_task = spawn_server(proxy_listener, proxy::router(dataplane), tx.subscribe());
+    let mut ui_task = spawn_server(ui_listener, ui::router(operator), tx.subscribe());
 
-    let mut proxy_task = tokio::spawn(async move {
-        axum::serve(proxy_listener, proxy::router(dataplane, max_concurrent))
-            .with_graceful_shutdown(async move {
-                let _ = rx_proxy.wait_for(|&s| s).await;
-            })
-            .await
-    });
-    let mut ui_task = tokio::spawn(async move {
-        axum::serve(ui_listener, ui::router(operator))
-            .with_graceful_shutdown(async move {
-                let _ = rx_ui.wait_for(|&s| s).await;
-            })
-            .await
-    });
-
-    tokio::select! {
+    let outcome = tokio::select! {
         () = shutdown_signal() => {
-            tracing::info!("shutdown signal received; draining connections");
-            let _ = shutdown_tx.send(true);
+            tracing::info!("shutdown signal received; draining HTTP listeners");
+            let _ = tx.send(true);
             let drain = async {
                 let (p, u) = tokio::join!(proxy_task, ui_task);
                 for (name, res) in [("proxy", p), ("ui", u)] {
-                    match res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => tracing::error!(server = name, error = %e, "shutdown error"),
-                        Err(e) => tracing::error!(server = name, error = %e, "server task panicked"),
+                    if let Err(err) = res.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string())) {
+                        tracing::error!(server = name, error = %err, "shutdown error");
                     }
                 }
             };
-            if tokio::time::timeout(SHUTDOWN_TIMEOUT, drain).await.is_err() {
-                tracing::warn!(timeout_secs = SHUTDOWN_TIMEOUT.as_secs(), "shutdown timed out");
+            if tokio::time::timeout(HTTP_SHUTDOWN_TIMEOUT, drain).await.is_err() {
+                tracing::warn!(timeout_secs = HTTP_SHUTDOWN_TIMEOUT.as_secs(), "HTTP shutdown timed out");
             }
             Ok(())
         }
-        res = &mut proxy_task => {
-            let _ = shutdown_tx.send(true);
-            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, ui_task).await;
-            Err(unexpected_exit("proxy", res))
-        }
-        res = &mut ui_task => {
-            let _ = shutdown_tx.send(true);
-            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, proxy_task).await;
-            Err(unexpected_exit("ui", res))
-        }
-    }
+        res = &mut proxy_task => abort_other(&tx, ui_task, "proxy", res).await,
+        res = &mut ui_task => abort_other(&tx, proxy_task, "ui", res).await,
+    };
+
+    tracing::info!("draining in-flight token refresh tasks");
+    shutdown_handle.drain(REFRESH_DRAIN_TIMEOUT).await;
+    outcome
 }
 
-fn unexpected_exit(
+async fn abort_other(
+    tx: &watch::Sender<bool>,
+    other: ServerTask,
     server: &'static str,
-    res: Result<Result<(), std::io::Error>, tokio::task::JoinError>,
-) -> CliError {
+    res: Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> Result<(), CliError> {
+    let _ = tx.send(true);
+    let _ = tokio::time::timeout(HTTP_SHUTDOWN_TIMEOUT, other).await;
     let detail = match res {
-        Ok(Ok(())) => "stopped unexpectedly".to_string(),
-        Ok(Err(err)) => err.to_string(),
-        Err(err) => format!("task join error: {err}"),
+        Ok(Ok(())) => "stopped unexpectedly".into(),
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => format!("task join error: {e}"),
     };
-    CliError::ServerExited { server, detail }
+    Err(CliError::ServerExited { server, detail })
 }
 
 async fn shutdown_signal() {
@@ -193,7 +177,7 @@ async fn shutdown_signal() {
             Ok(mut sig) => {
                 sig.recv().await;
             }
-            Err(_) => std::future::pending::<()>().await,
+            Err(_) => std::future::pending().await,
         }
     };
     #[cfg(not(unix))]

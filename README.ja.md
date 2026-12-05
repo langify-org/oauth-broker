@@ -3,16 +3,16 @@
 [English](README.md) | 日本語
 
 `oauth-broker` は、単一の Rust バイナリで完結する OAuth 2.1 トークンブローカー兼ストリーミング HTTP/SSE リバースプロキシ、およびゼロ JS の運用 UI です。
-特定プロトコルに依存しない設計のため、Bearer トークンやカスタム静的ヘッダーを使う任意の HTTP API で利用できます（受信 TLS 終端は Tailscale Serve などのエッジ層へ委譲します）。
+HTTP と OAuth 2.1 以外の特定プロトコルに依存しない設計のため、Bearer トークンやカスタム静的ヘッダーを使う任意の HTTP API でそのまま動作します（受信 TLS 終端は Tailscale Serve などのエッジ層やプライベートメッシュへ委譲します）。
 
 ## 主な機能
 
-- **OAuth 2.1 ライフサイクル**: 対話時限定の RFC 9728 / RFC 8414 / OIDC ディスカバリとエンドポイント固定、RFC 7591 Dynamic Client Registration（DCR）、必須 PKCE S256、RFC 9207 `iss` 検証、RFC 7009 失効。
-- **高耐性なトークン供給**: 切り離し実行によるキャンセル耐性 Singleflight リフレッシュ、Stale-while-revalidate、有界な 1 回リアクティブ `401` リプレイ（`64 KiB` 以下の本文）、複数ルートでの N:1 認証情報共有。
-- **スコープ付きストリーミングプロキシ**: ルート許可リスト付きクライアント別 Bearer 認証、カスタム静的ヘッダー注入（`InjectAs`）、厳格なステータス分離（`401` は受信認証失敗のみ）、`WWW-Authenticate`・`Set-Cookie` を除去する HTTP/SSE ストリーミング転送。
-- **単一 AEAD Vault**: 全 OAuth 状態を `<storage.dir>/state.sealed`（`XChaCha20-Poly1305`、`0700`/`0600`、排他 `vault.lock`、原子的リネーム）へ暗号化保存し、`config.toml` に生シークレットを置きません。
-- **ゼロ JS 運用 UI と JSON ステータス**: フェイルクローズ認証（`operator_token_file` またはループバック限定無認証）、ステートレス HMAC セッション Cookie、Host + Origin CSRF 検証、ループバック手動ペースト対応、`GET /api/status`。
-- **2 クレート防火壁**: `#![forbid(unsafe_code)]`、`broker-core` 内への秘密値隔離、コンパイル時検証済み 384 セルポリシー表、816 状態の網羅的 BFS モデル検査。
+- **OAuth 2.1 ライフサイクル**: 対話時限定の RFC 9728 / RFC 8414 / OIDC ディスカバリとエンドポイント固定、RFC 7591 Dynamic Client Registration（DCR）、必須 PKCE S256、厳格な RFC 9207 `iss` 検証、置換・孤児トークンに対する RFC 7009 失効。
+- **高耐性なトークン供給**: 切り離し実行のキャンセル耐性 Singleflight リフレッシュ（45 秒ウォッチドッグ復帰・SIGTERM 時の完了待機）、Stale-while-revalidate、有界な 1 回リアクティブ `401` リプレイ（`64 KiB` 以下の本文）、オーバーフロー安全な期限クランプ、複数ルートでの N:1 認証情報共有。
+- **スコープ付きストリーミングプロキシ**: ルーティング前 Bearer 認証、`CleanPath` によるパス走査拒否（`400`）、クライアント別ルート許可リスト、カスタム静的ヘッダー注入（`InjectAs`）、認証後 `401` 不可の型強制、`304` 透過（`301/302/303/307/308 -> 502`）、`PermitBody` による SSE 同時接続制御。
+- **単一 AEAD Vault**: 全 OAuth 状態を `<storage.dir>/state.sealed`（`OBV1`、`XChaCha20-Poly1305`、読込・書込双方で `0700`/`0600` 検証、`O_NOFOLLOW`、排他 `vault.lock`、`spawn_blocking` 原子的リネーム、バージョン不一致時のフェイルクローズ）へ暗号化保存し、`config.toml` に生シークレットを置きません。
+- **ゼロ JS 運用 UI と JSON ステータス**: フェイルクローズ認証（`operator_token_file` 32 バイト以上、またはループバック限定無認証）、`/login` と `/api/status` 共通の非 DoS レート制限、Vault 連携の失効可能セッション Cookie（`POST /logout` で `session_epoch` を更新）、Host + Origin/Sec-Fetch-Site CSRF 保護、サブパス `public_base_url`、手動ペースト対応。
+- **2 クレート防火壁**: `#![forbid(unsafe_code)]`、`broker-core` 内への秘密値隔離、`&SessionProof` ケーパビリティ強制、コンパイル時検証済み 16 セル `lease` / `view_state` 表、本番 `Slot::step` をそのまま探索する 1,428 状態の双模倣 BFS モデル検査。
 
 ## アーキテクチャ概要
 
@@ -25,19 +25,20 @@ API / Agent Clients                                    Operator Browser / CLI
 | oauth-broker (bin: 薄い Axum + Maud)   |    | oauth-broker (bin: 薄い Axum + UI) |
 | proxy_listen (例: :8090)               |    | ui_listen (例: :8092)              |
 |   GET /healthz                         |    |   GET /healthz, /api/status        |
-|   /* -> Dataplane                      |    |   /, /login, /auth/* -> Operator   |
+|   /* -> Dataplane                      |    |   /, /login, /logout, /auth/*      |
 +-------------------+--------------------+    +-----------------+------------------+
                     |                                           |
 ====================|======== 2 クレート防火壁 =================|===================
                     v                                           v
 +----------------------------------------------------------------------------------+
-| broker-core (lib TCB: 非公開 secret/sealed/machine/oauth/outbound モジュール)    |
-|   Dataplane (プロキシソース)   |   Operator (反変シンク、トークン戻り値ゼロ)     |
-|   - split_inbound & 検証       |   - 対話ディスカバリ + 確認画面 + DCR           |
-|   - Singleflight & 401 リプレイ|   - PKCE S256 コールバック / 手動ペースト / 失効|
-|   - rustls ストリーミング転送  |   - シークレット抜きステータスレポート          |
+| broker-core (lib TCB: 非公開 secret/sealed/chain/lifecycle/pipeline/oauth/...)   |
+|   Dataplane                    |   Operator (&SessionProof 必須)                 |
+|   - Req<Raw->Authed->Routed>   |   - AuthGate (非 DoS 10/60s + 失効可能 epoch)   |
+|   - CleanPath & 401 不可 Post  |   - 対話ディスカバリ + 確認画面 + DCR           |
+|   - Slot::step + PermitBody    |   - PKCE S256 コールバック / 手動ペースト / 失効|
+|   - rustls ストリーミング転送  |   - シークレット抜き StatusReport               |
 |                    \           |          /                                      |
-|                     +--> SealedFile<T> (state.sealed, XChaCha20-Poly1305)        |
+|                     +--> SealedFile<VaultSnapshot> (state.sealed, AEAD)          |
 +----------------------------------------+-----------------------------------------+
                                          |
                                          | Streaming HTTP / SSE + 注入認証ヘッダー
@@ -59,10 +60,10 @@ nix develop --command cargo test --workspace
 # オフライン構文・整合性チェック（ビルド時安全、シークレットファイル未読込）
 oauth-broker check --config /etc/oauth-broker/config.toml --offline
 
-# 実行前チェック（シークレットファイルの存在・可読性も非破壊で確認）
+# 実行前チェック（Vault ロック無しでシークレットファイル・32B 以上・重複を非破壊確認）
 oauth-broker check --config /etc/oauth-broker/config.toml
 
-# proxy_listen と ui_listen を起動
+# proxy_listen と ui_listen を起動（SIGTERM/SIGINT 時は更新完了を待機して終了）
 oauth-broker serve --config /etc/oauth-broker/config.toml
 
 # 運用者 Bearer トークン（または UI セッション Cookie）で状態 JSON を取得
@@ -79,7 +80,7 @@ curl -sf \
 services.oauth-broker = {
   enable = true;
 
-  # $CREDENTIALS_DIRECTORY へ読み込む（/nix/store にシークレットを残さない）
+  # $CREDENTIALS_DIRECTORY へ読み込む（/nix/store に秘密を残さない・各トークン 32 バイト以上）
   credentials = {
     "storage.key" = "/run/secrets/oauth-broker/storage.key";
     "operator.token" = "/run/secrets/oauth-broker/operator.token";
@@ -118,9 +119,9 @@ services.oauth-broker = {
 
 ## ドキュメント
 
-- [アーキテクチャと 3 層セキュリティモデル](docs/architecture.ja.md) — 2 クレート防火壁、Tier 1 コンパイル時証明、Tier 2 BFS モデル検査と実行時不変条件、Tier 3 外部公理。
+- [アーキテクチャと 3 層セキュリティモデル](docs/architecture.ja.md) — 4 つの中核定義、2 クレート防火壁、Tier 1 コンパイル時証明、Tier 2 双模倣 BFS モデル検査と実行時不変条件、Tier 3 外部公理。
 - [設定・エンドポイント・NixOS モジュール](docs/configuration.ja.md) — CLI リファレンス、`config.toml` 全スキーマ、HTTP エンドポイント（`/api/status`・UI・プロキシ）、NixOS RFC 42 モジュール。
-- [複数プロバイダの NixOS ゲートウェイ例](examples/homelab-mcp-gateway.nix) — Incus LXC 内で Google Workspace・Slack・Notion の MCP サーバを仲介する利用例。
+- [複数プロバイダの NixOS ゲートウェイ例](examples/homelab-mcp-gateway.nix) — Incus LXC 内で Tailnet 経由に Google Workspace・Slack・Notion の MCP サーバを仲介する構成例。
 
 ## ライセンス
 

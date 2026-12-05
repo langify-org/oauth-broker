@@ -1,490 +1,456 @@
-//! Domain-agnostic AEAD-sealed file store (`XChaCha20Poly1305`) with strict
-//! directory mode (`0700`), symlink rejection, process-lifetime OS locking,
-//! and atomic temp+fsync+rename persistence.
+#![allow(dead_code)] // Stage 1 foundation consumed by Stage 2 runtime/vault modules.
 
-#![allow(dead_code)]
-
-use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
+use std::io::{Read, Write};
 use std::marker::PhantomData;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::secret::{random_bytes, SecretError, VaultKey};
+use crate::secret::{random_bytes, ExposeWitness, SecretError, VaultKey};
 
 const MAGIC: &[u8; 4] = b"OBV1";
+const AAD: &[u8] = b"oauth-broker/vault/v2";
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
-const AAD: &[u8] = b"oauth-broker/vault/v1";
-const LOCK_FILE_NAME: &str = "vault.lock";
-const STATE_FILE_NAME: &str = "state.sealed";
-const TMP_FILE_NAME: &str = "state.sealed.tmp";
+const MAX_VAULT_BYTES: u64 = 16 * 1024 * 1024;
+const LOCK_FILE: &str = "vault.lock";
+const STATE_FILE: &str = "state.sealed";
+const TMP_FILE: &str = "state.sealed.tmp";
 
-#[derive(Debug, Error)]
-pub(crate) enum VaultError {
-    #[error("vault I/O error at `{path}`: {source}")]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ),
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+compile_error!("unsupported Unix target architecture for O_NOFOLLOW");
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SealedError {
+    #[error("vault I/O error at '{path}': {source}")]
     Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("vault path `{0}` must not be a symlink")]
-    SymlinkNotAllowed(PathBuf),
-    #[error("vault path `{0}` is not a directory")]
-    NotADirectory(PathBuf),
-    #[error("vault path `{0}` is not a regular file")]
-    NotAFile(PathBuf),
-    #[error("vault directory `{path}` has insecure permissions {mode:#05o} (expected 0700)")]
-    InsecurePermissions { path: PathBuf, mode: u32 },
-    #[error("vault `{0}` is already locked by another process")]
-    Locked(PathBuf),
-    #[error("sealed vault file is truncated or has invalid magic header")]
-    BadFormat,
-    #[error("sealed vault AEAD decryption failed (wrong key or tampered ciphertext)")]
-    DecryptFailed,
-    #[error("sealed vault AEAD encryption failed")]
-    EncryptFailed,
-    #[error("sealed vault payload is corrupt JSON")]
-    CorruptPayload,
-    #[error("failed to serialize vault payload: {0}")]
-    Serialize(serde_json::Error),
-    #[error(transparent)]
-    Secret(#[from] SecretError),
+    #[error("vault path '{0}' must not be a symlink")]
+    Symlink(PathBuf),
+    #[error("vault path '{path}' has insecure permissions {found:#o} (expected {expected:#o})")]
+    InsecurePermissions {
+        path: PathBuf,
+        found: u32,
+        expected: u32,
+    },
+    #[error("vault path '{0}' has unexpected file type")]
+    WrongFileType(PathBuf),
+    #[error("vault is already locked by another process")]
+    Locked,
+    #[error("vault file exceeds maximum size")]
+    TooLarge,
+    #[error("vault ciphertext is corrupt, truncated, or tampered")]
+    CorruptOrTampered,
+    #[error("vault serialization error: {0}")]
+    Json(String),
+    #[error("CSPRNG error: {0}")]
+    Rng(#[from] SecretError),
+    #[error("vault background save failed: {0}")]
+    Join(String),
 }
 
-fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> VaultError + '_ {
-    move |source| VaultError::Io {
+fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> SealedError + '_ {
+    move |source| SealedError::Io {
         path: path.to_path_buf(),
         source,
     }
 }
 
+fn check_mode(path: &Path, mode: u32, expected: u32) -> Result<(), SealedError> {
+    let found = mode & 0o777;
+    (found == expected)
+        .then_some(())
+        .ok_or_else(|| SealedError::InsecurePermissions {
+            path: path.to_path_buf(),
+            found,
+            expected,
+        })
+}
+
+fn ensure_dir_0700(dir: &Path) -> Result<(), SealedError> {
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() => Err(SealedError::Symlink(dir.to_path_buf())),
+        Ok(m) if !m.is_dir() => Err(SealedError::WrongFileType(dir.to_path_buf())),
+        Ok(m) => check_mode(dir, m.mode(), 0o700),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(io_err(dir))?;
+            ensure_dir_0700(dir)
+        }
+        Err(e) => Err(io_err(dir)(e)),
+    }
+}
+
+fn reject_symlink(path: &Path) -> Result<bool, SealedError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(SealedError::Symlink(path.to_path_buf())),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_err(path)(e)),
+    }
+}
+
+fn verify_regular_0600(file: &File, path: &Path) -> Result<(), SealedError> {
+    let meta = file.metadata().map_err(io_err(path))?;
+    if !meta.is_file() {
+        return Err(SealedError::WrongFileType(path.to_path_buf()));
+    }
+    check_mode(path, meta.mode(), 0o600)
+}
+
+/// Domain-agnostic XChaCha20-Poly1305 AEAD file backed by an exclusive `vault.lock`.
 pub(crate) struct SealedFile<T> {
     dir: PathBuf,
     cipher: XChaCha20Poly1305,
-    _lock: File,
+    _lock_file: File,
     _marker: PhantomData<fn() -> T>,
 }
 
-impl<T> fmt::Debug for SealedFile<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SealedFile")
-            .field("dir", &self.dir)
-            .finish()
-    }
-}
-
 impl<T> SealedFile<T> {
-    /// Opens (or initializes) an AEAD-sealed directory store, enforces mode
-    /// `0700` and non-symlink invariants, acquires an exclusive non-blocking
-    /// `vault.lock`, and decrypts `state.sealed` if present.
-    pub(crate) fn open(dir: &Path, key: VaultKey) -> Result<(Self, Option<T>), VaultError>
+    pub(crate) fn open(dir: PathBuf, key: &VaultKey) -> Result<(Self, Option<T>), SealedError>
     where
         T: DeserializeOwned,
     {
-        ensure_secure_dir(dir)?;
-
-        let lock_path = dir.join(LOCK_FILE_NAME);
-        let lock_file = open_no_symlink(&lock_path, true, false)?;
-        lock_file.try_lock().map_err(|err| match err {
-            std::fs::TryLockError::WouldBlock => VaultError::Locked(lock_path.clone()),
-            std::fs::TryLockError::Error(source) => io_err(&lock_path)(source),
+        ensure_dir_0700(&dir)?;
+        let lock_path = dir.join(LOCK_FILE);
+        reject_symlink(&lock_path)?;
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(&lock_path)
+            .map_err(io_err(&lock_path))?;
+        verify_regular_0600(&lock_file, &lock_path)?;
+        lock_file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => SealedError::Locked,
+            TryLockError::Error(src) => io_err(&lock_path)(src),
         })?;
 
-        let cipher = key.into_cipher();
-        let state_path = dir.join(STATE_FILE_NAME);
-        let initial = match fs::symlink_metadata(&state_path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(io_err(&state_path)(e)),
-            Ok(_) => {
-                let mut raw = Vec::new();
-                open_no_symlink(&state_path, false, false)?
-                    .read_to_end(&mut raw)
-                    .map_err(io_err(&state_path))?;
-                Some(decrypt_frame::<T>(&cipher, &raw)?)
+        let cipher = XChaCha20Poly1305::new(key.expose(ExposeWitness::for_vault()).into());
+        let state_path = dir.join(STATE_FILE);
+        let loaded = if reject_symlink(&state_path)? {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NOFOLLOW)
+                .open(&state_path)
+                .map_err(io_err(&state_path))?;
+            verify_regular_0600(&file, &state_path)?;
+            let mut raw = Vec::new();
+            file.take(MAX_VAULT_BYTES + 1)
+                .read_to_end(&mut raw)
+                .map_err(io_err(&state_path))?;
+            if raw.len() as u64 > MAX_VAULT_BYTES {
+                return Err(SealedError::TooLarge);
             }
+            Some(decrypt_json(&cipher, &raw)?)
+        } else {
+            None
         };
-
         Ok((
             Self {
-                dir: dir.to_path_buf(),
+                dir,
                 cipher,
-                _lock: lock_file,
+                _lock_file: lock_file,
                 _marker: PhantomData,
             },
-            initial,
+            loaded,
         ))
     }
 
-    /// Atomically seals and persists `value` to `<dir>/state.sealed` with a
-    /// fresh 24-byte random nonce, `fsync(tmp)`, `rename`, and `fsync(dir)`.
-    pub(crate) fn save(&mut self, value: &T) -> Result<(), VaultError>
+    pub(crate) fn save(&mut self, value: &T) -> Result<(), SealedError>
     where
         T: Serialize,
     {
-        verify_dir(&self.dir)?;
-
-        let plaintext = Zeroizing::new(serde_json::to_vec(value).map_err(VaultError::Serialize)?);
+        ensure_dir_0700(&self.dir)?;
+        let pt = Zeroizing::new(
+            serde_json::to_vec(value).map_err(|e| SealedError::Json(e.to_string()))?,
+        );
         let nonce = random_bytes::<NONCE_LEN>()?;
         let ct = self
             .cipher
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: &plaintext,
-                    aad: AAD,
-                },
-            )
-            .map_err(|_| VaultError::EncryptFailed)?;
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: &pt, aad: AAD })
+            .map_err(|_| SealedError::CorruptOrTampered)?;
 
-        let mut frame = Vec::with_capacity(MAGIC.len() + NONCE_LEN + ct.len());
-        frame.extend_from_slice(MAGIC);
-        frame.extend_from_slice(&nonce);
-        frame.extend_from_slice(&ct);
+        let mut env = Vec::with_capacity(MAGIC.len() + NONCE_LEN + ct.len());
+        env.extend_from_slice(MAGIC);
+        env.extend_from_slice(&nonce);
+        env.extend_from_slice(&ct);
 
-        let tmp_path = self.dir.join(TMP_FILE_NAME);
-        let state_path = self.dir.join(STATE_FILE_NAME);
-        {
-            let mut tmp = open_no_symlink(&tmp_path, true, true)?;
-            tmp.write_all(&frame).map_err(io_err(&tmp_path))?;
-            tmp.sync_all().map_err(io_err(&tmp_path))?;
+        let tmp = self.dir.join(TMP_FILE);
+        if reject_symlink(&tmp)? {
+            fs::remove_file(&tmp).map_err(io_err(&tmp))?;
         }
-        fs::rename(&tmp_path, &state_path).map_err(io_err(&state_path))?;
-        File::open(&self.dir)
-            .map_err(io_err(&self.dir))?
-            .sync_all()
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(&tmp)
+            .map_err(io_err(&tmp))?;
+        verify_regular_0600(&f, &tmp)?;
+        f.write_all(&env)
+            .and_then(|()| f.sync_all())
+            .map_err(io_err(&tmp))?;
+        drop(f);
+
+        let state = self.dir.join(STATE_FILE);
+        reject_symlink(&state)?;
+        fs::rename(&tmp, &state).map_err(io_err(&state))?;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(&self.dir)
+            .and_then(|d| d.sync_all())
             .map_err(io_err(&self.dir))
     }
+
+    pub(crate) async fn save_blocking(vault: Arc<Mutex<Self>>, value: T) -> Result<(), SealedError>
+    where
+        T: Serialize + Send + 'static,
+    {
+        tokio::task::spawn_blocking(move || {
+            vault.lock().unwrap_or_else(|e| e.into_inner()).save(&value)
+        })
+        .await
+        .map_err(|e| SealedError::Join(e.to_string()))?
+    }
 }
 
-fn decrypt_frame<T: DeserializeOwned>(
+fn decrypt_json<T: DeserializeOwned>(
     cipher: &XChaCha20Poly1305,
     raw: &[u8],
-) -> Result<T, VaultError> {
-    if raw.len() < MAGIC.len() + NONCE_LEN + TAG_LEN || &raw[..MAGIC.len()] != MAGIC {
-        return Err(VaultError::BadFormat);
+) -> Result<T, SealedError> {
+    if raw.len() < MAGIC.len() + NONCE_LEN + TAG_LEN || &raw[..4] != MAGIC {
+        return Err(SealedError::CorruptOrTampered);
     }
-    let nonce = XNonce::from_slice(&raw[MAGIC.len()..MAGIC.len() + NONCE_LEN]);
-    let plaintext = Zeroizing::new(
+    let pt = Zeroizing::new(
         cipher
             .decrypt(
-                nonce,
+                XNonce::from_slice(&raw[4..4 + NONCE_LEN]),
                 Payload {
-                    msg: &raw[MAGIC.len() + NONCE_LEN..],
+                    msg: &raw[4 + NONCE_LEN..],
                     aad: AAD,
                 },
             )
-            .map_err(|_| VaultError::DecryptFailed)?,
+            .map_err(|_| SealedError::CorruptOrTampered)?,
     );
-    serde_json::from_slice(&plaintext).map_err(|_| VaultError::CorruptPayload)
+    serde_json::from_slice(&pt).map_err(|e| SealedError::Json(e.to_string()))
 }
-
-fn ensure_secure_dir(dir: &Path) -> Result<(), VaultError> {
-    if let Err(e) = fs::symlink_metadata(dir) {
-        if e.kind() != ErrorKind::NotFound {
-            return Err(io_err(dir)(e));
-        }
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(dir).map_err(io_err(dir))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io_err(dir))?;
-        }
-    }
-    verify_dir(dir)
-}
-
-fn verify_dir(dir: &Path) -> Result<(), VaultError> {
-    let meta = fs::symlink_metadata(dir).map_err(io_err(dir))?;
-    if meta.file_type().is_symlink() {
-        return Err(VaultError::SymlinkNotAllowed(dir.to_path_buf()));
-    }
-    if !meta.is_dir() {
-        return Err(VaultError::NotADirectory(dir.to_path_buf()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode != 0o700 {
-            return Err(VaultError::InsecurePermissions {
-                path: dir.to_path_buf(),
-                mode,
-            });
-        }
-    }
-    Ok(())
-}
-
-fn open_no_symlink(path: &Path, write: bool, truncate: bool) -> Result<File, VaultError> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(VaultError::SymlinkNotAllowed(path.to_path_buf()));
-        }
-        Ok(m) if !m.is_file() => return Err(VaultError::NotAFile(path.to_path_buf())),
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(io_err(path)(e)),
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    if write {
-        opts.write(true).create(true).truncate(truncate);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if write {
-            opts.mode(0o600);
-        }
-        if O_NOFOLLOW != 0 {
-            opts.custom_flags(O_NOFOLLOW);
-        }
-    }
-
-    let file = opts.open(path).map_err(|source| {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if source.raw_os_error() == Some(ELOOP_ERRNO) {
-            return VaultError::SymlinkNotAllowed(path.to_path_buf());
-        }
-        io_err(path)(source)
-    })?;
-
-    if !file.metadata().map_err(io_err(path))?.is_file() {
-        return Err(VaultError::NotAFile(path.to_path_buf()));
-    }
-    #[cfg(unix)]
-    if write {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(io_err(path))?;
-    }
-    Ok(file)
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
-))]
-const O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(
-    unix,
-    not(any(
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "riscv64",
-                target_arch = "aarch64",
-                target_arch = "arm"
-            )
-        ),
-        target_os = "macos"
-    ))
-))]
-const O_NOFOLLOW: i32 = 0;
-
-#[cfg(target_os = "linux")]
-const ELOOP_ERRNO: i32 = 40;
-#[cfg(target_os = "macos")]
-const ELOOP_ERRNO: i32 = 62;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
     use serde::{Deserialize, Serialize};
-    use tempfile::TempDir;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::secret::parse_vault_key;
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    struct SampleState {
-        counter: u64,
-        label: String,
+    struct DummyState {
+        epoch: u64,
+        note: String,
     }
 
-    fn key(byte: u8) -> VaultKey {
-        VaultKey::from_bytes([byte; 32])
+    fn test_key(byte: u8) -> VaultKey {
+        parse_vault_key(&[byte; 32]).unwrap()
     }
 
-    #[test]
-    fn open_save_reopen_roundtrip_and_fresh_nonces() {
-        let tmp = TempDir::new().unwrap();
+    #[tokio::test]
+    async fn roundtrip_save_blocking_and_reopen() {
+        let tmp = tempdir().unwrap();
         let vault_dir = tmp.path().join("vault");
+        let key = test_key(0x5a);
 
-        let (mut cell, initial) = SealedFile::<SampleState>::open(&vault_dir, key(0x11)).unwrap();
+        let (vault, initial) = SealedFile::<DummyState>::open(vault_dir.clone(), &key).unwrap();
         assert!(initial.is_none());
-
-        let s1 = SampleState {
-            counter: 42,
-            label: "hello".into(),
+        let shared = Arc::new(Mutex::new(vault));
+        let st = DummyState {
+            epoch: 7,
+            note: "hello".into(),
         };
-        cell.save(&s1).unwrap();
-        let bytes1 = fs::read(vault_dir.join(STATE_FILE_NAME)).unwrap();
-        assert_eq!(&bytes1[..4], MAGIC);
+        SealedFile::save_blocking(Arc::clone(&shared), st.clone())
+            .await
+            .unwrap();
+        drop(shared);
 
-        cell.save(&s1).unwrap();
-        let bytes2 = fs::read(vault_dir.join(STATE_FILE_NAME)).unwrap();
-        assert_ne!(bytes1, bytes2);
-        drop(cell);
-
-        let (_cell2, loaded) = SealedFile::<SampleState>::open(&vault_dir, key(0x11)).unwrap();
-        assert_eq!(loaded, Some(s1));
+        let (_vault2, loaded) = SealedFile::<DummyState>::open(vault_dir, &key).unwrap();
+        assert_eq!(loaded, Some(st));
     }
 
     #[test]
-    fn wrong_key_and_tampered_ciphertext_fail_decryption() {
-        let tmp = TempDir::new().unwrap();
+    fn enforces_0600_on_read_and_detects_tamper_and_wrong_key() {
+        let tmp = tempdir().unwrap();
         let vault_dir = tmp.path().join("vault");
+        let key = test_key(0xaa);
 
-        let (mut cell, _) = SealedFile::<SampleState>::open(&vault_dir, key(0x22)).unwrap();
-        cell.save(&SampleState {
-            counter: 1,
-            label: "secret".into(),
-        })
-        .unwrap();
-        drop(cell);
+        let (mut vault, _) = SealedFile::<DummyState>::open(vault_dir.clone(), &key).unwrap();
+        vault
+            .save(&DummyState {
+                epoch: 1,
+                note: "ok".into(),
+            })
+            .unwrap();
+        drop(vault);
 
+        let state_path = vault_dir.join(STATE_FILE);
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
-            SealedFile::<SampleState>::open(&vault_dir, key(0x33)),
-            Err(VaultError::DecryptFailed)
+            SealedFile::<DummyState>::open(vault_dir.clone(), &key).err(),
+            Some(SealedError::InsecurePermissions {
+                expected: 0o600,
+                ..
+            })
         ));
 
-        let state_path = vault_dir.join(STATE_FILE_NAME);
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            SealedFile::<DummyState>::open(vault_dir.clone(), &test_key(0xbb)).err(),
+            Some(SealedError::CorruptOrTampered)
+        ));
+
         let mut bytes = fs::read(&state_path).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0x01;
+        *bytes.last_mut().unwrap() ^= 0x01;
         fs::write(&state_path, &bytes).unwrap();
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(matches!(
-            SealedFile::<SampleState>::open(&vault_dir, key(0x22)),
-            Err(VaultError::DecryptFailed)
-        ));
-
-        bytes[0] = b'X';
-        fs::write(&state_path, &bytes).unwrap();
-        assert!(matches!(
-            SealedFile::<SampleState>::open(&vault_dir, key(0x22)),
-            Err(VaultError::BadFormat)
+            SealedFile::<DummyState>::open(vault_dir, &key).err(),
+            Some(SealedError::CorruptOrTampered)
         ));
     }
 
     #[test]
-    fn exclusive_lock_blocks_second_opener_until_drop() {
-        let tmp = TempDir::new().unwrap();
-        let vault_dir = tmp.path().join("vault");
-
-        let (cell1, _) = SealedFile::<SampleState>::open(&vault_dir, key(0x44)).unwrap();
-        assert!(matches!(
-            SealedFile::<SampleState>::open(&vault_dir, key(0x44)),
-            Err(VaultError::Locked(_))
-        ));
-        drop(cell1);
-        assert!(SealedFile::<SampleState>::open(&vault_dir, key(0x44)).is_ok());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_insecure_dir_mode_and_symlinks_and_enforces_modes() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-
-        let tmp = TempDir::new().unwrap();
-
-        let loose_dir = tmp.path().join("loose");
-        fs::create_dir(&loose_dir).unwrap();
-        fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(
-            SealedFile::<SampleState>::open(&loose_dir, key(0x55)),
-            Err(VaultError::InsecurePermissions { mode: 0o755, .. })
-        ));
-
+    fn rejects_symlinks_and_concurrent_try_lock() {
+        let tmp = tempdir().unwrap();
         let real_dir = tmp.path().join("real");
-        fs::create_dir(&real_dir).unwrap();
-        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let link_dir = tmp.path().join("link_dir");
+        DirBuilder::new().mode(0o700).create(&real_dir).unwrap();
+        let link_dir = tmp.path().join("link");
         symlink(&real_dir, &link_dir).unwrap();
+        let key = test_key(0x33);
         assert!(matches!(
-            SealedFile::<SampleState>::open(&link_dir, key(0x55)),
-            Err(VaultError::SymlinkNotAllowed(_))
+            SealedFile::<DummyState>::open(link_dir, &key).err(),
+            Some(SealedError::Symlink(_))
         ));
 
-        let target = tmp.path().join("outside");
-        fs::write(&target, b"dummy").unwrap();
-        symlink(&target, real_dir.join(STATE_FILE_NAME)).unwrap();
+        let target = tmp.path().join("target.bin");
+        fs::write(&target, b"x").unwrap();
+        let dir2 = tmp.path().join("v2");
+        DirBuilder::new().mode(0o700).create(&dir2).unwrap();
+        symlink(&target, dir2.join(STATE_FILE)).unwrap();
         assert!(matches!(
-            SealedFile::<SampleState>::open(&real_dir, key(0x55)),
-            Err(VaultError::SymlinkNotAllowed(_))
+            SealedFile::<DummyState>::open(dir2, &key).err(),
+            Some(SealedError::Symlink(_))
         ));
-        fs::remove_file(real_dir.join(STATE_FILE_NAME)).unwrap();
 
-        let (mut cell, _) = SealedFile::<SampleState>::open(&real_dir, key(0x55)).unwrap();
-        symlink(&target, real_dir.join(TMP_FILE_NAME)).unwrap();
+        let dir3 = tmp.path().join("v3");
+        let (mut v1, _) = SealedFile::<DummyState>::open(dir3.clone(), &key).unwrap();
         assert!(matches!(
-            cell.save(&SampleState {
-                counter: 7,
-                label: "x".into()
+            SealedFile::<DummyState>::open(dir3.clone(), &key).err(),
+            Some(SealedError::Locked)
+        ));
+
+        // Symlinked state.sealed.tmp is rejected on save.
+        symlink(&target, dir3.join(TMP_FILE)).unwrap();
+        assert!(matches!(
+            v1.save(&DummyState {
+                epoch: 2,
+                note: "x".into()
             }),
-            Err(VaultError::SymlinkNotAllowed(_))
+            Err(SealedError::Symlink(_))
         ));
-        fs::remove_file(real_dir.join(TMP_FILE_NAME)).unwrap();
-        drop(cell);
+    }
 
-        fs::remove_file(real_dir.join(LOCK_FILE_NAME)).unwrap();
-        symlink(&target, real_dir.join(LOCK_FILE_NAME)).unwrap();
+    #[test]
+    fn rejects_insecure_dir_and_lock_permissions() {
+        let tmp = tempdir().unwrap();
+        let key = test_key(0x44);
+
+        let wide_dir = tmp.path().join("wide");
+        DirBuilder::new().mode(0o755).create(&wide_dir).unwrap();
         assert!(matches!(
-            SealedFile::<SampleState>::open(&real_dir, key(0x55)),
-            Err(VaultError::SymlinkNotAllowed(_))
+            SealedFile::<DummyState>::open(wide_dir, &key).err(),
+            Some(SealedError::InsecurePermissions {
+                expected: 0o700,
+                ..
+            })
         ));
-        fs::remove_file(real_dir.join(LOCK_FILE_NAME)).unwrap();
 
+        let lock_dir = tmp.path().join("badlock");
+        DirBuilder::new().mode(0o700).create(&lock_dir).unwrap();
+        let lock_path = lock_dir.join(LOCK_FILE);
+        fs::write(&lock_path, b"").unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
-            SealedFile::<SampleState>::open(&target, key(0x55)),
-            Err(VaultError::NotADirectory(_))
+            SealedFile::<DummyState>::open(lock_dir, &key).err(),
+            Some(SealedError::InsecurePermissions {
+                expected: 0o600,
+                ..
+            })
         ));
-
-        let fresh = tmp.path().join("fresh_vault");
-        let (mut cell, _) = SealedFile::<SampleState>::open(&fresh, key(0x55)).unwrap();
-        cell.save(&SampleState {
-            counter: 9,
-            label: "perms".into(),
-        })
-        .unwrap();
-        assert_eq!(
-            fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(fresh.join(LOCK_FILE_NAME))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(fresh.join(STATE_FILE_NAME))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
     }
 }

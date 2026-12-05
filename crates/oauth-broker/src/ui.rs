@@ -1,6 +1,9 @@
 //! Zero-JS Maud operator Web UI, fail-closed Host + Origin/Sec-Fetch-Site CSRF
-//! enforcement, stateless HMAC session cookies, flow-cookie-bound OAuth flows,
-//! and `/api/status`.
+//! enforcement, vault-backed revocable HMAC sessions, flow-cookie-bound OAuth
+//! flows, subpath `public_base_url` mounting, and `/api/status`.
+
+use std::future::Future;
+use std::str::FromStr;
 
 use axum::extract::{Form, Path, Query, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -11,14 +14,15 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use broker_core::{
     parse_endpoints_fingerprint_hex, BeginOutcome, CredentialId, CredentialStateKind,
-    CredentialStatus, EndpointsSummary, LoginError, Operator, OperatorError, UiPublicInfo,
+    CredentialStatus, EndpointsSummary, FlowBinding, LoginError, Operator, OperatorError,
+    SessionProof, UiPublicInfo,
 };
 use bytes::Bytes;
 use maud::{html, Markup, DOCTYPE};
 use serde::Deserialize;
 use serde_json::json;
 
-const CSP_HEADER: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const SESSION_MAX_AGE_SECS: u64 = 2_592_000;
 const FLOW_MAX_AGE_SECS: u64 = 900;
 
@@ -33,99 +37,109 @@ struct UiState {
 impl UiState {
     fn new(operator: Operator) -> Self {
         let info = operator.ui_config();
-        let expected_host = info.public_base_url.authority();
-        let expected_origin = info.public_base_url.origin();
-        let base_path = info
-            .public_base_url
-            .as_str()
-            .strip_prefix(&expected_origin)
-            .unwrap_or("")
-            .to_string();
         Self {
+            expected_host: info.public_base_url.authority(),
+            expected_origin: info.public_base_url.origin(),
+            base_path: info.public_base_url.base_path().to_owned(),
             operator,
-            expected_host,
-            expected_origin,
-            base_path,
         }
     }
-
     fn path(&self, suffix: &str) -> String {
         if self.base_path.is_empty() {
-            suffix.into()
+            suffix.to_owned()
         } else {
             format!("{}{suffix}", self.base_path)
         }
     }
-
     fn cfg(&self) -> &UiPublicInfo {
         self.operator.ui_config()
     }
-
-    fn err_page(&self, status: StatusCode, msg: &str) -> Response {
-        html_resp(
-            status,
-            page(
-                &self.cfg().title,
-                html! {
-                    div class="card" {
-                        h2 { "Action Failed" }
-                        p class="banner err" { (msg) }
-                        p { a class="btn" href=(self.path("/")) { "Back to Dashboard" } }
-                    }
-                },
-            ),
-        )
+    fn session_cookie_proof(&self, headers: &HeaderMap) -> Option<SessionProof> {
+        matching_cookies(headers, self.cfg().session_cookie_name)
+            .find_map(|v| self.operator.check_session(v))
     }
-
+    fn browser_session(&self, headers: &HeaderMap) -> Option<SessionProof> {
+        self.operator
+            .unauthenticated_proof()
+            .or_else(|| self.session_cookie_proof(headers))
+    }
+    fn err_page(&self, status: StatusCode, msg: &str) -> Response {
+        let body = html! {
+            div class="card" {
+                h2 { "Action Failed" } p class="banner err" { (msg) }
+                p { a class="btn" href=(self.path("/")) { "Back to Dashboard" } }
+            }
+        };
+        html_resp(status, page(&self.cfg().title, body))
+    }
     fn op_err(&self, err: OperatorError) -> Response {
         self.err_page(op_err_status(&err), &err.to_string())
+    }
+    fn require_cred(
+        &self,
+        headers: &HeaderMap,
+        raw_id: &str,
+    ) -> Result<(SessionProof, CredentialId), Response> {
+        let Some(session) = self.browser_session(headers) else {
+            return Err(see_other(&self.path("/login")));
+        };
+        let id = CredentialId::from_str(raw_id)
+            .map_err(|_| self.err_page(StatusCode::BAD_REQUEST, "Invalid credential ID."))?;
+        Ok((session, id))
     }
 }
 
 /// Builds the operator UI + `/api/status` router bound to `server.ui_listen`.
+///
+/// Mounts under `public_base_url.base_path()` when non-empty while keeping
+/// `/healthz` reachable at BOTH `/healthz` and `{base_path}/healthz`.
 pub fn router(operator: Operator) -> Router {
     let state = UiState::new(operator);
-    Router::new()
-        .route(
-            "/healthz",
-            get(|| async { Json(json!({ "status": "ok" })) }),
-        )
-        .route("/api/status", get(api_status))
-        .route("/login", get(login_get).post(login_post))
-        .route("/logout", post(logout_post))
-        .route("/", get(dashboard))
-        .route("/auth/start/{id}", post(auth_start))
-        .route("/auth/callback/{id}", get(auth_callback))
-        .route("/auth/paste/{id}", post(auth_paste))
-        .route("/auth/revoke/{id}", post(auth_revoke))
-        .with_state(state.clone())
+    let mut app = Router::new()
+        .route(&state.path("/healthz"), get(healthz))
+        .route(&state.path("/api/status"), get(api_status))
+        .route(&state.path("/login"), get(login_get).post(login_post))
+        .route(&state.path("/logout"), post(logout_post))
+        .route(&state.path("/"), get(dashboard))
+        .route(&state.path("/auth/start/{id}"), post(auth_start))
+        .route(&state.path("/auth/callback/{id}"), get(auth_callback))
+        .route(&state.path("/auth/paste/{id}"), post(auth_paste))
+        .route(&state.path("/auth/revoke/{id}"), post(auth_revoke));
+
+    if !state.base_path.is_empty() {
+        app = app
+            .route("/healthz", get(healthz))
+            .route(&state.base_path, get(dashboard));
+    }
+
+    app.with_state(state.clone())
         .layer(middleware::from_fn_with_state(state, host_and_csrf_guard))
         .layer(middleware::from_fn(security_headers))
+}
+
+async fn healthz() -> impl IntoResponse {
+    Json(json!({ "status": "ok" }))
 }
 
 async fn security_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    h.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP_HEADER),
-    );
+    for (k, v) in [
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::CONTENT_SECURITY_POLICY, CSP),
+    ] {
+        h.insert(k, HeaderValue::from_static(v));
+    }
     resp
 }
 
 async fn host_and_csrf_guard(State(state): State<UiState>, req: Request, next: Next) -> Response {
-    let is_healthz =
-        req.uri().path() == "/healthz" && matches!(*req.method(), Method::GET | Method::HEAD);
+    let path = req.uri().path();
+    let is_healthz = matches!(*req.method(), Method::GET | Method::HEAD)
+        && (path == "/healthz" || (!state.base_path.is_empty() && path == state.path("/healthz")));
     if !is_healthz && !valid_host(req.headers(), &state.expected_host, state.cfg().is_https) {
         return plain_err(StatusCode::BAD_REQUEST, "invalid or missing Host header");
     }
@@ -151,124 +165,150 @@ fn valid_host(headers: &HeaderMap, expected: &str, is_https: bool) -> bool {
         || expected.contains(':'),
         |r| r.split_once(']').is_some_and(|(_, a)| a.starts_with(':')),
     );
-    if !has_port {
-        let default_port = if is_https { ":443" } else { ":80" };
-        if let Some(stripped) = raw.strip_suffix(default_port) {
-            return stripped.eq_ignore_ascii_case(expected);
-        }
-    }
-    false
+    let port = if is_https { ":443" } else { ":80" };
+    !has_port
+        && raw
+            .strip_suffix(port)
+            .is_some_and(|s| s.eq_ignore_ascii_case(expected))
 }
 
 fn valid_post_csrf(headers: &HeaderMap, expected_origin: &str) -> bool {
-    let Some(origin) = single_header_str(headers, &header::ORIGIN) else {
-        return false;
-    };
-    if !origin.eq_ignore_ascii_case(expected_origin) {
+    if !single_header_str(headers, &header::ORIGIN)
+        .is_some_and(|o| o.eq_ignore_ascii_case(expected_origin))
+    {
         return false;
     }
     let sfs = HeaderName::from_static("sec-fetch-site");
     let mut it = headers.get_all(&sfs).iter();
-    if let Some(first) = it.next() {
-        if it.next().is_some() {
-            return false;
-        }
-        return first
+    match (it.next(), it.next()) {
+        (None, _) => true,
+        (Some(v), None) => v
             .to_str()
-            .is_ok_and(|v| v.eq_ignore_ascii_case("same-origin"));
+            .is_ok_and(|s| s.eq_ignore_ascii_case("same-origin")),
+        (Some(_), Some(_)) => false,
     }
-    true
 }
 
 fn single_header_str<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
     let mut it = headers.get_all(name).iter();
-    let first = it.next()?;
-    if it.next().is_some() {
-        return None;
+    match (it.next(), it.next()) {
+        (Some(v), None) => v.to_str().ok().filter(|s| !s.is_empty()),
+        _ => None,
     }
-    first.to_str().ok().filter(|s| !s.is_empty())
 }
 
-fn get_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    for val in headers.get_all(header::COOKIE) {
-        let Ok(raw) = val.to_str() else { continue };
-        for pair in raw.split(';') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k.trim() == name {
-                    let v = v.trim();
-                    if !v.is_empty() {
-                        return Some(v.to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
+/// Yields EVERY non-empty value for `name` across all `Cookie` headers so a
+/// shadowed garbage cookie on a more specific path cannot DoS a valid cookie.
+fn matching_cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
+        .filter_map(move |pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k.trim() == name)
+                .then_some(v.trim())
+                .filter(|v| !v.is_empty())
+        })
 }
 
-fn build_cookie(name: &str, value: &str, max_age: u64, is_https: bool) -> HeaderValue {
+fn looks_like_flow_token(s: &str) -> bool {
+    s.len() == 43
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn with_cookie(
+    mut resp: Response,
+    name: &str,
+    val: &str,
+    max_age: u64,
+    is_https: bool,
+) -> Response {
     let secure = if is_https { "; Secure" } else { "" };
-    HeaderValue::from_str(&format!(
-        "{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure}"
+    let hdr = HeaderValue::from_str(&format!(
+        "{name}={val}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure}"
     ))
-    .expect("valid cookie header")
+    .expect("valid cookie header");
+    resp.headers_mut().append(header::SET_COOKIE, hdr);
+    resp
 }
 
-fn is_browser_authed(op: &Operator, headers: &HeaderMap) -> bool {
-    let cfg = op.ui_config();
-    cfg.is_unauthenticated
-        || get_cookie(headers, cfg.session_cookie_name).is_some_and(|v| op.check_session(&v))
-}
-
-fn require_authed_cred(
+async fn try_flow_cookies<F, Fut>(
     state: &UiState,
     headers: &HeaderMap,
-    raw_id: &str,
-) -> Result<CredentialId, Response> {
-    if !is_browser_authed(&state.operator, headers) {
-        return Err(see_other(&state.path("/login")));
-    }
-    CredentialId::parse(raw_id)
-        .map_err(|_| state.err_page(StatusCode::BAD_REQUEST, "Invalid credential ID."))
-}
-
-fn require_flow_hash(state: &UiState, headers: &HeaderMap) -> Result<[u8; 32], Response> {
-    let Some(raw) = get_cookie(headers, state.cfg().flow_cookie_name) else {
+    mut attempt: F,
+) -> Result<Result<(), OperatorError>, Response>
+where
+    F: FnMut(FlowBinding) -> Fut,
+    Fut: Future<Output = Result<(), OperatorError>>,
+{
+    let cookies: Vec<&str> = matching_cookies(headers, state.cfg().flow_cookie_name).collect();
+    if cookies.is_empty() {
         return Err(state.err_page(
             StatusCode::BAD_REQUEST,
             "Missing authorization flow cookie. Please start login again from the dashboard.",
         ));
-    };
-    Ok(state.operator.hash_flow_cookie(&raw))
+    }
+    let mut last_err = None;
+    for raw in cookies {
+        match attempt(state.operator.parse_flow_cookie(raw)).await {
+            Ok(()) => return Ok(Ok(())),
+            Err(err @ OperatorError::Pending("flow cookie mismatch")) => last_err = Some(err),
+            Err(err) => return Ok(Err(err)),
+        }
+    }
+    Ok(Err(last_err.expect("non-empty flow cookies")))
 }
 
 // -----------------------------------------------------------------------------
 // Route Handlers
 // -----------------------------------------------------------------------------
 
-async fn api_status(State(state): State<UiState>, headers: HeaderMap) -> Response {
-    let bearer_ok = single_header_str(&headers, &header::AUTHORIZATION)
-        .and_then(|s| s.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, tok)| tok.trim())
-        .filter(|tok| !tok.is_empty())
-        .is_some_and(|tok| state.operator.check_operator_bearer(tok));
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, tok) = single_header_str(headers, &header::AUTHORIZATION)?.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then_some(tok.trim())
+        .filter(|t| !t.is_empty())
+}
 
-    if !is_browser_authed(&state.operator, &headers) && !bearer_ok {
-        let mut resp = (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        )
-            .into_response();
-        resp.headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        return resp;
+fn json_resp(status: StatusCode, hdr: (HeaderName, &'static str), code: &str) -> Response {
+    (
+        status,
+        [(hdr.0, HeaderValue::from_static(hdr.1))],
+        Json(json!({ "error": code })),
+    )
+        .into_response()
+}
+
+async fn api_status(State(state): State<UiState>, headers: HeaderMap) -> Response {
+    if let Some(session) = state.browser_session(&headers) {
+        return Json(state.operator.status(&session)).into_response();
     }
-    Json(state.operator.status()).into_response()
+    if let Some(tok) = bearer_token(&headers) {
+        match state.operator.check_operator_bearer(tok) {
+            Ok(session) => return Json(state.operator.status(&session)).into_response(),
+            Err(LoginError::RateLimited) => {
+                return json_resp(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    (header::RETRY_AFTER, "60"),
+                    "rate_limited",
+                );
+            }
+            Err(LoginError::InvalidToken | LoginError::UnauthenticatedMode) => {}
+        }
+    }
+    json_resp(
+        StatusCode::UNAUTHORIZED,
+        (header::WWW_AUTHENTICATE, "Bearer"),
+        "unauthorized",
+    )
 }
 
 async fn login_get(State(state): State<UiState>, headers: HeaderMap) -> Response {
-    if is_browser_authed(&state.operator, &headers) {
+    if state.browser_session(&headers).is_some() {
         return see_other(&state.path("/"));
     }
     html_resp(StatusCode::OK, render_login(&state, None))
@@ -285,26 +325,23 @@ async fn login_post(State(state): State<UiState>, Form(form): Form<LoginForm>) -
         return see_other(&state.path("/"));
     }
     match state.operator.login(&form.token) {
-        Ok(cookie_val) => {
-            let mut resp = see_other(&state.path("/"));
-            resp.headers_mut().append(
-                header::SET_COOKIE,
-                build_cookie(
-                    cfg.session_cookie_name,
-                    &cookie_val,
-                    SESSION_MAX_AGE_SECS,
-                    cfg.is_https,
-                ),
-            );
-            resp
+        Ok((val, _)) => {
+            let r = see_other(&state.path("/"));
+            with_cookie(
+                r,
+                cfg.session_cookie_name,
+                &val,
+                SESSION_MAX_AGE_SECS,
+                cfg.is_https,
+            )
         }
-        Err(LoginError::RateLimited) => html_resp(
-            StatusCode::TOO_MANY_REQUESTS,
-            render_login(
-                &state,
-                Some("Too many failed login attempts. Please wait a minute and try again."),
-            ),
-        ),
+        Err(LoginError::RateLimited) => {
+            let msg = "Too many failed login attempts. Please wait a minute and try again.";
+            html_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                render_login(&state, Some(msg)),
+            )
+        }
         Err(LoginError::InvalidToken) => html_resp(
             StatusCode::UNAUTHORIZED,
             render_login(&state, Some("Invalid operator token.")),
@@ -313,18 +350,27 @@ async fn login_post(State(state): State<UiState>, Form(form): Form<LoginForm>) -
     }
 }
 
-async fn logout_post(State(state): State<UiState>) -> Response {
+async fn logout_post(State(state): State<UiState>, headers: HeaderMap) -> Response {
     let cfg = state.cfg();
-    let mut resp = see_other(&state.path(if cfg.is_unauthenticated {
+    if !cfg.is_unauthenticated {
+        if let Some(session) = state.session_cookie_proof(&headers) {
+            if let Err(err) = state.operator.logout(&session).await {
+                return state.op_err(err);
+            }
+        }
+    }
+    let dest = if cfg.is_unauthenticated {
         "/"
     } else {
         "/login"
-    }));
-    resp.headers_mut().append(
-        header::SET_COOKIE,
-        build_cookie(cfg.session_cookie_name, "", 0, cfg.is_https),
-    );
-    resp
+    };
+    with_cookie(
+        see_other(&state.path(dest)),
+        cfg.session_cookie_name,
+        "",
+        0,
+        cfg.is_https,
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -338,15 +384,15 @@ async fn dashboard(
     headers: HeaderMap,
     Query(query): Query<DashboardQuery>,
 ) -> Response {
-    if !is_browser_authed(&state.operator, &headers) {
+    let Some(session) = state.browser_session(&headers) else {
         return see_other(&state.path("/login"));
-    }
+    };
     let notice = match query.notice.as_deref() {
         Some("connected") => Some("Credential connected successfully."),
         Some("revoked") => Some("Credential revoked."),
         _ => None,
     };
-    let report = state.operator.status();
+    let report = state.operator.status(&session);
     html_resp(
         StatusCode::OK,
         render_dashboard(&state, &report.credentials, notice),
@@ -373,61 +419,55 @@ async fn auth_start(
     Path(raw_id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
-    let cred_id = match require_authed_cred(&state, &headers, &raw_id) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
-    let confirmed_fp = match extract_confirm_fingerprint(&body) {
-        Ok(fp) => fp,
-        Err(msg) => return state.err_page(StatusCode::BAD_REQUEST, msg),
-    };
+) -> Result<Response, Response> {
+    let (session, cred_id) = state.require_cred(&headers, &raw_id)?;
+    let confirmed_fp = extract_confirm_fingerprint(&body)
+        .map_err(|msg| state.err_page(StatusCode::BAD_REQUEST, msg))?;
     let cfg = state.cfg();
-    let (flow_hash, new_cookie) = match get_cookie(&headers, cfg.flow_cookie_name) {
-        Some(raw) => (state.operator.hash_flow_cookie(&raw), None),
-        None => match state.operator.mint_flow_cookie() {
-            Ok((raw, hash)) => (
-                hash,
-                Some(build_cookie(
-                    cfg.flow_cookie_name,
-                    &raw,
-                    FLOW_MAX_AGE_SECS,
-                    cfg.is_https,
-                )),
-            ),
-            Err(err) => return state.op_err(err),
-        },
-    };
-    let mut resp = match state
-        .operator
-        .begin(&cred_id, flow_hash, confirmed_fp)
-        .await
+    let (flow_raw, flow_binding) = match matching_cookies(&headers, cfg.flow_cookie_name)
+        .filter(|v| looks_like_flow_token(v))
+        .last()
     {
-        Ok(BeginOutcome::Confirm {
+        Some(raw) => (raw.to_owned(), state.operator.parse_flow_cookie(raw)),
+        None => state
+            .operator
+            .mint_flow_cookie()
+            .map_err(|e| state.op_err(e))?,
+    };
+    let resp = match state
+        .operator
+        .begin(&session, &cred_id, &flow_binding, confirmed_fp)
+        .await
+        .map_err(|e| state.op_err(e))?
+    {
+        BeginOutcome::Confirm {
             endpoints,
             changed,
             fingerprint_hex,
-        }) => html_resp(
+        } => html_resp(
             StatusCode::OK,
             render_confirm(&state, &cred_id, &endpoints, changed, &fingerprint_hex),
         ),
-        Ok(BeginOutcome::Redirect {
+        BeginOutcome::Redirect {
             authorize_url,
             manual_paste_redirect_uri: None,
-        }) => see_other(&authorize_url),
-        Ok(BeginOutcome::Redirect {
+        } => see_other(&authorize_url),
+        BeginOutcome::Redirect {
             authorize_url,
             manual_paste_redirect_uri: Some(redir),
-        }) => html_resp(
+        } => html_resp(
             StatusCode::OK,
             render_manual_paste(&state, &cred_id, Some((&authorize_url, &redir)), None),
         ),
-        Err(err) => state.op_err(err),
     };
-    if let Some(cookie) = new_cookie {
-        resp.headers_mut().append(header::SET_COOKIE, cookie);
-    }
-    resp
+    // Always re-emit Set-Cookie with fresh Max-Age=900 (refreshes aging flow cookies).
+    Ok(with_cookie(
+        resp,
+        cfg.flow_cookie_name,
+        &flow_raw,
+        FLOW_MAX_AGE_SECS,
+        cfg.is_https,
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -443,38 +483,31 @@ async fn auth_callback(
     Path(raw_id): Path<String>,
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
-) -> Response {
-    let cred_id = match require_authed_cred(&state, &headers, &raw_id) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+) -> Result<Response, Response> {
+    let (session, cred_id) = state.require_cred(&headers, &raw_id)?;
     if q.error.is_some() {
-        return state.err_page(
+        return Err(state.err_page(
             StatusCode::BAD_REQUEST,
             "The authorization server returned an error. Return to the dashboard to retry.",
-        );
+        ));
     }
-    let flow_hash = match require_flow_hash(&state, &headers) {
-        Ok(h) => h,
-        Err(resp) => return resp,
-    };
     let (Some(code), Some(oauth_state)) = (
         q.code.filter(|s| !s.is_empty()),
         q.state.filter(|s| !s.is_empty()),
     ) else {
-        return state.err_page(
+        return Err(state.err_page(
             StatusCode::BAD_REQUEST,
             "Missing required `code` or `state` callback parameters.",
-        );
+        ));
     };
-    match state
-        .operator
-        .complete(&cred_id, flow_hash, &code, &oauth_state, q.iss.as_deref())
-        .await
-    {
-        Ok(()) => see_other(&state.path("/?notice=connected")),
-        Err(err) => state.op_err(err),
-    }
+    let iss = q.iss.as_deref();
+    try_flow_cookies(&state, &headers, |binding| {
+        let (op, s, id, c, st) = (&state.operator, &session, &cred_id, &code, &oauth_state);
+        async move { op.complete(s, id, &binding, c, st, iss).await }
+    })
+    .await?
+    .map_err(|e| state.op_err(e))?;
+    Ok(see_other(&state.path("/?notice=connected")))
 }
 
 #[derive(Deserialize)]
@@ -487,25 +520,30 @@ async fn auth_paste(
     Path(raw_id): Path<String>,
     headers: HeaderMap,
     Form(form): Form<PasteForm>,
-) -> Response {
-    let cred_id = match require_authed_cred(&state, &headers, &raw_id) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
-    let flow_hash = match require_flow_hash(&state, &headers) {
-        Ok(h) => h,
-        Err(resp) => return resp,
-    };
-    match state
-        .operator
-        .complete_from_url(&cred_id, flow_hash, &form.callback_url)
-        .await
-    {
-        Ok(()) => see_other(&state.path("/?notice=connected")),
-        Err(err) => html_resp(
-            op_err_status(&err),
+) -> Result<Response, Response> {
+    let (session, cred_id) = state.require_cred(&headers, &raw_id)?;
+    let res = try_flow_cookies(&state, &headers, |binding| {
+        let (op, s, id, url) = (&state.operator, &session, &cred_id, &form.callback_url);
+        async move { op.complete_from_url(s, id, &binding, url).await }
+    })
+    .await?;
+    match res {
+        Ok(()) => Ok(see_other(&state.path("/?notice=connected"))),
+        Err(err) if is_retryable_paste_error(&err) => Ok(html_resp(
+            StatusCode::BAD_REQUEST,
             render_manual_paste(&state, &cred_id, None, Some(&err.to_string())),
-        ),
+        )),
+        Err(err) => Err(state.op_err(err)),
+    }
+}
+
+fn is_retryable_paste_error(err: &OperatorError) -> bool {
+    match err {
+        OperatorError::Pending("unknown state" | "flow cookie mismatch") => true,
+        OperatorError::OAuth(m) => {
+            m.starts_with("invalid pasted callback") || m.starts_with("callback missing required")
+        }
+        _ => false,
     }
 }
 
@@ -513,33 +551,24 @@ async fn auth_revoke(
     State(state): State<UiState>,
     Path(raw_id): Path<String>,
     headers: HeaderMap,
-) -> Response {
-    let cred_id = match require_authed_cred(&state, &headers, &raw_id) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
-    match state.operator.revoke(&cred_id).await {
-        Ok(()) => see_other(&state.path("/?notice=revoked")),
-        Err(err) => state.op_err(err),
-    }
+) -> Result<Response, Response> {
+    let (session, cred_id) = state.require_cred(&headers, &raw_id)?;
+    state
+        .operator
+        .revoke(&session, &cred_id)
+        .await
+        .map_err(|e| state.op_err(e))?;
+    Ok(see_other(&state.path("/?notice=revoked")))
 }
 
 fn html_resp(status: StatusCode, markup: Markup) -> Response {
-    (
-        status,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        markup.into_string(),
-    )
-        .into_response()
+    let ct = [(header::CONTENT_TYPE, "text/html; charset=utf-8")];
+    (status, ct, markup.into_string()).into_response()
 }
 
 fn plain_err(status: StatusCode, msg: &'static str) -> Response {
-    (
-        status,
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        msg,
-    )
-        .into_response()
+    let ct = [(header::CONTENT_TYPE, "text/plain; charset=utf-8")];
+    (status, ct, msg).into_response()
 }
 
 fn see_other(location: &str) -> Response {
@@ -558,6 +587,13 @@ fn op_err_status(err: &OperatorError) -> StatusCode {
         OperatorError::NotOAuthCredential(_)
         | OperatorError::Pending(_)
         | OperatorError::StaleFlow => StatusCode::BAD_REQUEST,
+        OperatorError::OAuth(m)
+            if m.starts_with("invalid pasted callback")
+                || m.starts_with("callback missing required")
+                || m.starts_with("authorization denied:") =>
+        {
+            StatusCode::BAD_REQUEST
+        }
         OperatorError::MissingRegistrationEndpoint | OperatorError::OAuth(_) => {
             StatusCode::BAD_GATEWAY
         }
@@ -569,42 +605,25 @@ fn op_err_status(err: &OperatorError) -> StatusCode {
 // Zero-JS Maud Templates (Inline CSS only, zero external assets)
 // -----------------------------------------------------------------------------
 
-const STYLE: &str = r#"
-:root{color-scheme:light dark;--bg:#f8fafc;--card:#fff;--fg:#0f172a;--muted:#64748b;--bd:#e2e8f0;--accent:#2563eb;--ok:#15803d;--ok-bg:#dcfce7;--warn:#a16207;--warn-bg:#fef9c3;--err:#b91c1c;--err-bg:#fee2e2}
-@media(prefers-color-scheme:dark){:root{--bg:#0b1120;--card:#111827;--fg:#f1f5f9;--muted:#94a3b8;--bd:#1f2937;--accent:#3b82f6;--ok:#86efac;--ok-bg:#14532d;--warn:#fde047;--warn-bg:#422006;--err:#fca5a5;--err-bg:#7f1d1d}}
-*{box-sizing:border-box}
-body{margin:0;padding:1.25rem;font:15px/1.5 system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg)}
-main{max-width:56rem;margin:0 auto}
-header{display:flex;justify-content:space-between;align-items:center;gap:1rem;margin-bottom:1rem;flex-wrap:wrap}
-h1{font-size:1.35rem;margin:0}h2{font-size:1.1rem;margin:0 0 .75rem}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:.6rem;padding:1rem;margin-bottom:.9rem}
-.row{display:flex;justify-content:space-between;align-items:center;gap:.75rem;flex-wrap:wrap}
-.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(12rem,1fr));gap:.4rem 1rem;margin:.65rem 0;font-size:.9rem}
-.k{color:var(--muted);font-size:.8rem;display:block}
-.badge{display:inline-block;padding:.15rem .5rem;border-radius:999px;font-size:.78rem;font-weight:600;border:1px solid var(--bd)}
-.b-ok{background:var(--ok-bg);color:var(--ok);border-color:transparent}
-.b-warn{background:var(--warn-bg);color:var(--warn);border-color:transparent}
-.banner{padding:.7rem .9rem;border-radius:.5rem;margin-bottom:1rem;font-size:.92rem}
-.banner.ok{background:var(--ok-bg);color:var(--ok)}.banner.warn{background:var(--warn-bg);color:var(--warn)}.banner.err{background:var(--err-bg);color:var(--err)}
-.actions{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.65rem}.actions form{margin:0}
-button,.btn{display:inline-block;padding:.45rem .85rem;border-radius:.4rem;border:1px solid var(--bd);background:var(--card);color:var(--fg);font:inherit;cursor:pointer;text-decoration:none}
-button.primary,.btn.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
-button.danger{color:var(--err);border-color:var(--err)}
-input[type=password],input[type=text]{width:100%;padding:.55rem .7rem;border:1px solid var(--bd);border-radius:.4rem;background:var(--bg);color:var(--fg);font:inherit;margin:.4rem 0 .75rem}
-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.86rem;word-break:break-all}
-dl{margin:.5rem 0}dt{color:var(--muted);font-size:.8rem;margin-top:.5rem}dd{margin:.1rem 0 0}
-"#;
+const STYLE: &str = "\
+:root{color-scheme:light dark;--bg:#f8fafc;--card:#fff;--fg:#0f172a;--muted:#64748b;--bd:#e2e8f0;--accent:#2563eb;--ok:#15803d;--ok-bg:#dcfce7;--warn:#a16207;--warn-bg:#fef9c3;--err:#b91c1c;--err-bg:#fee2e2}\
+@media(prefers-color-scheme:dark){:root{--bg:#0b1120;--card:#111827;--fg:#f1f5f9;--muted:#94a3b8;--bd:#1f2937;--accent:#3b82f6;--ok:#86efac;--ok-bg:#14532d;--warn:#fde047;--warn-bg:#422006;--err:#fca5a5;--err-bg:#7f1d1d}}\
+*{box-sizing:border-box}body{margin:0;padding:1.25rem;font:15px/1.5 system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg)}\
+main{max-width:56rem;margin:0 auto}header{display:flex;justify-content:space-between;align-items:center;gap:1rem;margin-bottom:1rem;flex-wrap:wrap}\
+h1{font-size:1.35rem;margin:0}h2{font-size:1.1rem;margin:0 0 .75rem}.card{background:var(--card);border:1px solid var(--bd);border-radius:.6rem;padding:1rem;margin-bottom:.9rem}\
+.row{display:flex;justify-content:space-between;align-items:center;gap:.75rem;flex-wrap:wrap}.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(12rem,1fr));gap:.4rem 1rem;margin:.65rem 0;font-size:.9rem}\
+.k{color:var(--muted);font-size:.8rem;display:block}.badge{display:inline-block;padding:.15rem .5rem;border-radius:999px;font-size:.78rem;font-weight:600;border:1px solid var(--bd)}\
+.b-ok{background:var(--ok-bg);color:var(--ok);border-color:transparent}.b-warn{background:var(--warn-bg);color:var(--warn);border-color:transparent}.b-err{background:var(--err-bg);color:var(--err);border-color:transparent}\
+.banner{padding:.7rem .9rem;border-radius:.5rem;margin-bottom:1rem;font-size:.92rem}.banner.ok{background:var(--ok-bg);color:var(--ok)}.banner.warn{background:var(--warn-bg);color:var(--warn)}.banner.err{background:var(--err-bg);color:var(--err)}\
+.actions{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.65rem}.actions form{margin:0}button,.btn{display:inline-block;padding:.45rem .85rem;border-radius:.4rem;border:1px solid var(--bd);background:var(--card);color:var(--fg);font:inherit;cursor:pointer;text-decoration:none}\
+button.primary,.btn.primary{background:var(--accent);color:#fff;border-color:var(--accent)}button.danger{color:var(--err);border-color:var(--err)}\
+input[type=password],input[type=text]{width:100%;padding:.55rem .7rem;border:1px solid var(--bd);border-radius:.4rem;background:var(--bg);color:var(--fg);font:inherit;margin:.4rem 0 .75rem}\
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.86rem;word-break:break-all}dl{margin:.5rem 0}dt{color:var(--muted);font-size:.8rem;margin-top:.5rem}dd{margin:.1rem 0 0}";
 
 fn page(title: &str, body: Markup) -> Markup {
     html! {
-        (DOCTYPE)
-        html lang="en" {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
-                title { (title) }
-                style { (maud::PreEscaped(STYLE)) }
-            }
+        (DOCTYPE) html lang="en" {
+            head { meta charset="utf-8"; meta name="viewport" content="width=device-width, initial-scale=1"; title { (title) } style { (maud::PreEscaped(STYLE)) } }
             body { main { (body) } }
         }
     }
@@ -636,15 +655,10 @@ fn render_dashboard(state: &UiState, creds: &[CredentialStatus], notice: Option<
         html! {
             header {
                 h1 { (&cfg.title) }
-                @if !cfg.is_unauthenticated {
-                    form method="post" action=(state.path("/logout")) { button type="submit" { "Logout" } }
-                }
+                @if !cfg.is_unauthenticated { form method="post" action=(state.path("/logout")) { button type="submit" { "Logout" } } }
             }
             @if cfg.is_unauthenticated {
-                div class="banner warn" {
-                    strong { "Warning: " }
-                    "Unauthenticated UI mode is enabled (loopback only). Anyone with local access can manage OAuth credentials."
-                }
+                div class="banner warn" { strong { "Warning: " } "Unauthenticated UI mode is enabled (loopback only). Anyone with local access can manage OAuth credentials." }
             }
             @if let Some(msg) = notice { div class="banner ok" { (msg) } }
             @for cred in creds { (render_credential_card(state, cred)) }
@@ -657,16 +671,14 @@ fn render_credential_card(state: &UiState, cred: &CredentialStatus) -> Markup {
         CredentialStateKind::Active => ("badge b-ok", "Active"),
         CredentialStateKind::NeedsLogin => ("badge b-warn", "Needs Login"),
         CredentialStateKind::Refreshing => ("badge b-warn", "Refreshing"),
+        CredentialStateKind::Backoff => ("badge b-err", "Backoff"),
         CredentialStateKind::Static => ("badge", "Static"),
     };
     let is_oauth = cred.state != CredentialStateKind::Static;
-    let start_lbl = if matches!(
-        cred.state,
-        CredentialStateKind::Active | CredentialStateKind::Refreshing
-    ) {
-        "Re-login"
-    } else {
+    let start_lbl = if matches!(cred.state, CredentialStateKind::NeedsLogin) {
         "Login"
+    } else {
+        "Re-login"
     };
     html! {
         section class="card" {
@@ -681,41 +693,21 @@ fn render_credential_card(state: &UiState, cred: &CredentialStatus) -> Markup {
                 div {
                     span class="k" { "Routes" }
                     @if cred.routes.is_empty() { "—" } @else {
-                        @for (i, r) in cred.routes.iter().enumerate() {
-                            @if i > 0 { ", " }
-                            code { (r.as_str()) }
-                        }
+                        @for (i, r) in cred.routes.iter().enumerate() { @if i > 0 { ", " } code { (r) } }
                     }
                 }
                 @if is_oauth {
-                    div {
-                        span class="k" { "Expires (UTC)" }
-                        @if let Some(exp) = &cred.expires_at { code { (exp) } } @else { "—" }
-                    }
-                    div {
-                        span class="k" { "Refresh Token" }
-                        @if cred.has_refresh_token { "Present" } @else { "None" }
-                    }
-                    @if cred.kind == "oauth_dcr" {
-                        div {
-                            span class="k" { "DCR Client" }
-                            @if cred.has_dcr_registration { "Registered" } @else { "Not registered" }
-                        }
-                    }
+                    div { span class="k" { "Expires (UTC)" } @if let Some(e) = &cred.expires_at { code { (e) } } @else { "—" } }
+                    div { span class="k" { "Refresh Token" } @if cred.has_refresh_token { "Present" } @else { "None" } }
+                    @if cred.kind == "oauth_dcr" { div { span class="k" { "DCR Client" } @if cred.has_dcr_registration { "Registered" } @else { "Not registered" } } }
                 }
             }
-            @if cred.backoff_active {
-                p class="banner warn" { "Refresh backoff active — retrying automatically after cooldown." }
-            }
+            @if cred.backoff_active { p class="banner warn" { "Refresh backoff active — retrying automatically after cooldown." } }
             @if let Some(err) = &cred.last_error { p class="banner err" { "Last error: " (err) } }
             @if is_oauth {
                 div class="actions" {
-                    form method="post" action=(state.path(&format!("/auth/start/{}", cred.id))) {
-                        button class="primary" type="submit" { (start_lbl) }
-                    }
-                    form method="post" action=(state.path(&format!("/auth/revoke/{}", cred.id))) {
-                        button class="danger" type="submit" { "Revoke" }
-                    }
+                    form method="post" action=(state.path(&format!("/auth/start/{}", cred.id))) { button class="primary" type="submit" { (start_lbl) } }
+                    form method="post" action=(state.path(&format!("/auth/revoke/{}", cred.id))) { button class="danger" type="submit" { "Revoke" } }
                 }
             }
         }
@@ -736,21 +728,16 @@ fn render_confirm(
             div class="card" {
                 h2 { "Credential: " code { (cred_id.as_str()) } }
                 @if changed {
-                    p class="banner err" {
-                        strong { "Warning: " }
-                        "Discovered OAuth endpoints have CHANGED since they were previously pinned. Verify every URL carefully before continuing."
-                    }
+                    p class="banner err" { strong { "Warning: " } "Discovered OAuth endpoints have CHANGED since they were previously pinned. Verify every URL carefully before continuing." }
                 } @else {
-                    p class="banner warn" {
-                        "First-time endpoint discovery. Verify the endpoints below before authorizing; once confirmed they will be pinned in the vault."
-                    }
+                    p class="banner warn" { "First-time endpoint discovery. Verify the endpoints below before authorizing; once confirmed they will be pinned in the vault." }
                 }
                 dl {
                     @if let Some(iss) = &ep.issuer { dt { "Issuer" } dd { code { (iss) } } }
-                    dt { "Authorization Endpoint" } dd { code { (&ep.auth_url) } }
-                    dt { "Token Endpoint" } dd { code { (&ep.token_url) } }
-                    @if let Some(reg) = &ep.registration_url { dt { "Registration Endpoint (DCR)" } dd { code { (reg) } } }
-                    @if let Some(rev) = &ep.revocation_url { dt { "Revocation Endpoint" } dd { code { (rev) } } }
+                    dt { "Authorization Endpoint" } dd { code { (&ep.authorization_endpoint) } }
+                    dt { "Token Endpoint" } dd { code { (&ep.token_endpoint) } }
+                    @if let Some(reg) = &ep.registration_endpoint { dt { "Registration Endpoint (DCR)" } dd { code { (reg) } } }
+                    @if let Some(rev) = &ep.revocation_endpoint { dt { "Revocation Endpoint" } dd { code { (rev) } } }
                 }
                 div class="actions" {
                     form method="post" action=(state.path(&format!("/auth/start/{cred_id}"))) {
@@ -778,13 +765,10 @@ fn render_manual_paste(
                 h2 { "Credential: " code { (cred_id.as_str()) } }
                 @if let Some(err) = error_msg {
                     p class="banner err" { (err) }
-                    p { "If you pasted the wrong URL, your pending authorization is still active — paste the correct redirected URL below:" }
+                    p { "If you pasted the wrong URL, paste the correct redirected URL below, or cancel to start a new login from the dashboard:" }
                 }
                 @if let Some((auth_url, redirect_uri)) = authorize_link {
-                    p {
-                        "1. Open the authorization link below in a new tab and approve access. "
-                        "Your browser will redirect to " code { (redirect_uri) } " (an unreachable page error is expected)."
-                    }
+                    p { "1. Open the authorization link below in a new tab and approve access. Your browser will redirect to " code { (redirect_uri) } " (an unreachable page error is expected)." }
                     p { a class="btn primary" href=(auth_url) target="_blank" rel="noopener noreferrer" { "Open Authorization Page" } }
                     p { "2. Copy the complete redirected URL from your browser address bar and paste it below:" }
                 }

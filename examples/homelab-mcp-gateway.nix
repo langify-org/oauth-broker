@@ -19,9 +19,9 @@
 #     populated by sops-nix, agenix, or a read-only host bind-mount, loaded via
 #     systemd `LoadCredential=`):
 #       storage.key                   (32-byte raw/hex/base64 vault encryption key)
-#       operator.token                (operator web UI bearer/login token)
-#       claude.token                  (inbound proxy token for `claude` client)
-#       codex.token                   (inbound proxy token for `codex` client)
+#       operator.token                (operator web UI login/API token, >= 32 bytes)
+#       claude.token                  (inbound proxy token for `claude` client, >= 32 bytes)
+#       codex.token                   (inbound proxy token for `codex` client, >= 32 bytes)
 #       google-personal.client_secret (Google OAuth client secret for personal account)
 #       google-work.client_secret     (Google OAuth client secret for work account)
 { ... }:
@@ -85,8 +85,9 @@ in
     uid = 900;
     gid = 900;
 
-    # Open only the authenticated proxy listener port (8090); keep UI on 127.0.0.1:8092.
-    openFirewall = true;
+    # Keep the host firewall closed: `proxy_listen` binds to a private Tailnet IP
+    # (encrypted WireGuard transport) rather than plaintext `0.0.0.0`.
+    openFirewall = false;
 
     # Loaded by systemd into `$CREDENTIALS_DIRECTORY` (zero secrets in `/nix/store`,
     # and `storage.key` is kept strictly outside `settings.storage.dir`).
@@ -101,7 +102,10 @@ in
 
     settings = {
       server = {
-        proxy_listen = "0.0.0.0:8090";
+        # Bind proxy to the container's Tailnet/WireGuard IP so client Bearer tokens
+        # stay on an encrypted private mesh (or bind `127.0.0.1:8090` behind Tailscale
+        # Serve). Avoid plaintext `0.0.0.0:8090` with `openFirewall = true`.
+        proxy_listen = "100.64.0.10:8090";
         ui_listen = "127.0.0.1:8092";
         refresh_margin_secs = 300;
         pending_auth_ttl_secs = 600;

@@ -1,27 +1,24 @@
-//! Parametric broker configuration specification, strongly-typed domain IDs,
-//! cross-field validation, and canonical credential binding hashes.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::fs;
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
-use http::header::{self, HeaderName, HeaderValue};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
-use thiserror::Error;
+use http::header::{HeaderName, HeaderValue, AUTHORIZATION};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::url::{OutboundUrl, PublicBaseUrl, RedirectUrl};
+use crate::refined::{
+    canonical_sha256, CleanPath, ClientName, CredentialId, OutboundUrl, PublicBaseUrl, RedirectUrl,
+    RoutePrefix,
+};
+use crate::secret::{
+    parse_vault_key, read_secret_file, read_secret_text, Client, ExposeWitness, KeyedVerifier,
+    Operator, Secret, SecretError, Static, VaultKey,
+};
 
-pub const DEFAULT_REFRESH_MARGIN_SECS: u64 = 300;
-pub const DEFAULT_PENDING_AUTH_TTL_SECS: u64 = 600;
-pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
-pub const DEFAULT_MAX_CONCURRENT_PROXY_REQUESTS: usize = 256;
-
-/// OAuth authorization query parameters reserved by the broker's own OAuth 2.1
-/// / PKCE / RFC 8707 flow and forbidden in `extra_auth_params`.
-pub const RESERVED_AUTH_PARAMS: &[&str] = &[
+const MIN_TOKEN_BYTES: usize = 32;
+pub(crate) const RESERVED_AUTH_PARAMS: &[&str] = &[
     "response_type",
     "client_id",
     "redirect_uri",
@@ -31,24 +28,9 @@ pub const RESERVED_AUTH_PARAMS: &[&str] = &[
     "scope",
     "resource",
 ];
-
 const FORBIDDEN_INJECT_HEADERS: &[&str] = &[
     "host",
-    "connection",
-    "transfer-encoding",
     "content-length",
-    "te",
-    "upgrade",
-    "keep-alive",
-    "proxy-authorization",
-    "proxy-connection",
-    "trailer",
-];
-
-const FORBIDDEN_ROUTE_EXTRA_HEADERS: &[&str] = &[
-    "host",
-    "authorization",
-    "cookie",
     "connection",
     "keep-alive",
     "proxy-authenticate",
@@ -58,366 +40,92 @@ const FORBIDDEN_ROUTE_EXTRA_HEADERS: &[&str] = &[
     "trailer",
     "transfer-encoding",
     "upgrade",
-    "content-length",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("invalid identifier `{value}`: must match [a-zA-Z0-9_-]{{1,64}}")]
-    InvalidIdentifier { value: String },
-    #[error("invalid route prefix `{value}`: {reason}")]
-    InvalidRoutePrefix { value: String, reason: &'static str },
-    #[error("invalid secret path: {reason}")]
-    InvalidSecretPath { reason: &'static str },
-    #[error("header `{header}` is forbidden for credential injection")]
-    ForbiddenInjectHeader { header: String },
-    #[error("invalid credential injection prefix: contains invalid HTTP header value characters")]
-    InvalidInjectPrefix,
-    #[error("proxy_listen and ui_listen must not be identical ({addr})")]
-    IdenticalListenAddresses { addr: SocketAddr },
-    #[error("invalid server setting `{field}`: must be at least {min}")]
-    InvalidServerThreshold { field: &'static str, min: u64 },
-    #[error("unauthenticated UI mode is only permitted on loopback ui_listen (got {addr})")]
-    UnauthenticatedUiNonLoopback { addr: SocketAddr },
-    #[error("storage.dir must not be empty")]
-    EmptyStorageDir,
-    #[error("storage.key `{key}` must not be located inside storage.dir `{dir}`")]
-    KeyInsideStorageDir { key: PathBuf, dir: PathBuf },
-    #[error("at least one client must be configured")]
-    NoClients,
-    #[error("at least one route must be configured")]
-    NoRoutes,
-    #[error("client `{client}` allowlist must not be empty")]
-    EmptyClientRoutes { client: ClientName },
-    #[error("client `{client}` references unknown route prefix `{route}`")]
-    UnknownClientRoute {
-        client: ClientName,
-        route: RoutePrefix,
-    },
-    #[error("route `{route}` references unknown credential `{credential}`")]
-    UnknownRouteCredential {
-        route: RoutePrefix,
-        credential: CredentialId,
-    },
-    #[error("credential `{credential}` has an empty OAuth `{field}`")]
-    EmptyOAuthField {
-        credential: CredentialId,
-        field: &'static str,
-    },
-    #[error("credential `{credential}` cannot use a confidential client_secret with EndpointSource::Resource discovery (use AuthServer or Explicit)")]
-    ConfidentialClientWithResourceDiscovery { credential: CredentialId },
-    #[error(
-        "credential `{credential}` uses DCR with Explicit endpoints but omits registration_url"
-    )]
-    DcrRequiresRegistrationUrl { credential: CredentialId },
-    #[error("credential `{credential}` sets reserved or empty extra_auth_params key `{param}`")]
-    ReservedAuthParam {
-        credential: CredentialId,
-        param: String,
-    },
-    #[error("credential `{credential}` contains invalid scope `{scope}`")]
-    InvalidScope {
-        credential: CredentialId,
-        scope: String,
-    },
-    #[error("route `{route}` has invalid extra_headers name `{header}`")]
-    InvalidExtraHeaderName { route: RoutePrefix, header: String },
-    #[error("route `{route}` has invalid extra_headers value for `{header}`")]
-    InvalidExtraHeaderValue { route: RoutePrefix, header: String },
-    #[error("route `{route}` forbids extra_headers entry `{header}`")]
-    ForbiddenExtraHeader { route: RoutePrefix, header: String },
-    #[error("route `{route}` extra_headers `{header}` collides with credential `{credential}` injection header")]
-    ExtraHeaderCollidesWithInject {
-        route: RoutePrefix,
-        credential: CredentialId,
-        header: String,
-    },
+    #[error("configuration validation failed: {0}")]
+    Invalid(String),
+    #[error("secret loading failed for {field}: {message}")]
+    Secret { field: String, message: String },
 }
 
-fn validate_identifier(raw: &str) -> Result<(), ConfigError> {
-    if raw.is_empty()
-        || raw.len() > 64
-        || !raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err(ConfigError::InvalidIdentifier {
-            value: raw.to_string(),
-        });
-    }
-    Ok(())
+fn ensure(cond: bool, msg: impl Into<String>) -> Result<(), ConfigError> {
+    cond.then_some(())
+        .ok_or_else(|| ConfigError::Invalid(msg.into()))
 }
-
-macro_rules! define_id_type {
-    ($name:ident, $doc:expr) => {
-        #[doc = $doc]
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(String);
-
-        impl $name {
-            pub fn parse(raw: &str) -> Result<Self, ConfigError> {
-                validate_identifier(raw)?;
-                Ok(Self(raw.to_string()))
-            }
-
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = ConfigError;
-
-            fn from_str(s: &str) -> Result<Self, Self::Err> {
-                Self::parse(s)
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.0)
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(&self.0)
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let raw = String::deserialize(deserializer)?;
-                Self::parse(&raw).map_err(serde::de::Error::custom)
-            }
-        }
-    };
+fn non_empty_path(p: &Path, field: &str) -> Result<(), ConfigError> {
+    ensure(!p.as_os_str().is_empty(), format!("{field}: empty path"))
 }
-
-define_id_type!(
-    CredentialId,
-    "Validated credential identifier (`[a-zA-Z0-9_-]{1,64}`)."
-);
-define_id_type!(
-    ClientName,
-    "Validated proxy client identifier (`[a-zA-Z0-9_-]{1,64}`)."
-);
-
-/// Validated route path prefix.
-///
-/// Must start with `/`, have no trailing `/` unless `/`, no `..`, no `//`, no
-/// query/fragment, and no whitespace or control characters.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RoutePrefix(String);
-
-impl RoutePrefix {
-    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
-        let err = |reason| ConfigError::InvalidRoutePrefix {
-            value: raw.to_string(),
-            reason,
-        };
-        if !raw.starts_with('/') {
-            return Err(err("must start with `/`"));
-        }
-        if raw.len() > 1 && raw.ends_with('/') {
-            return Err(err("must not end with `/` unless prefix is `/`"));
-        }
-        if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(err("must not contain whitespace or control characters"));
-        }
-        if raw.contains('?') || raw.contains('#') {
-            return Err(err("must not contain query or fragment"));
-        }
-        if raw.contains("..") {
-            return Err(err("must not contain `..`"));
-        }
-        if raw.contains("//") || raw.contains('\\') {
-            return Err(err("must not contain `//` or `\\`"));
-        }
-        Ok(Self(raw.to_string()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
+fn sec_err(field: impl Into<String>) -> impl FnOnce(SecretError) -> ConfigError {
+    move |e| ConfigError::Secret {
+        field: field.into(),
+        message: e.to_string(),
     }
 }
 
-impl FromStr for RoutePrefix {
-    type Err = ConfigError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-    }
+/// Phase marker indexing `Spec<P>` (`Parsed` holds paths; `Loaded` holds in-memory secrets).
+pub trait Phase {
+    type Secret: fmt::Debug;
+}
+#[derive(Clone, Debug)]
+pub struct Parsed;
+impl Phase for Parsed {
+    type Secret = SecretPath;
+}
+#[allow(dead_code)] // Consumed by Stage 2 runtime.
+#[derive(Debug)]
+pub(crate) struct Loaded;
+impl Phase for Loaded {
+    type Secret = LoadedSecret;
+}
+#[allow(dead_code)] // Consumed by Stage 2 runtime.
+#[derive(Debug)]
+pub(crate) enum LoadedSecret {
+    VaultKey(VaultKey),
+    Operator(Secret<Operator>),
+    InboundClient(Secret<Client>),
+    StaticToken(Secret<Static>),
+    OAuthClientSecret(Secret<Client>),
 }
 
-impl fmt::Display for RoutePrefix {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl Serialize for RoutePrefix {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for RoutePrefix {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
-
-/// Filesystem path to a secret file (relative paths resolve against
-/// `$CREDENTIALS_DIRECTORY` when provided).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// File path to a secret (resolved against `$CREDENTIALS_DIRECTORY` when relative).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct SecretPath(PathBuf);
 
 impl SecretPath {
-    pub fn new(path: impl Into<PathBuf>) -> Result<Self, ConfigError> {
-        let path = path.into();
-        if path.as_os_str().is_empty() {
-            return Err(ConfigError::InvalidSecretPath {
-                reason: "path must not be empty",
-            });
-        }
-        if path.to_string_lossy().contains('\0') {
-            return Err(ConfigError::InvalidSecretPath {
-                reason: "path must not contain NUL bytes",
-            });
-        }
-        Ok(Self(path))
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
     }
-
     pub fn as_path(&self) -> &Path {
         &self.0
     }
-
-    /// Resolves a relative secret path against `creds_dir` (`$CREDENTIALS_DIRECTORY`).
     pub fn resolve(&self, creds_dir: Option<&Path>) -> PathBuf {
-        if self.0.is_absolute() {
-            self.0.clone()
-        } else if let Some(dir) = creds_dir {
-            dir.join(&self.0)
-        } else {
-            self.0.clone()
+        match creds_dir {
+            Some(dir) if self.0.is_relative() => dir.join(&self.0),
+            _ => self.0.clone(),
         }
     }
 }
 
-impl fmt::Display for SecretPath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0.display())
-    }
-}
-
-impl Serialize for SecretPath {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0.to_str() {
-            Some(s) => serializer.serialize_str(s),
-            None => Err(serde::ser::Error::custom("secret path is not valid UTF-8")),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for SecretPath {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::new(raw).map_err(serde::de::Error::custom)
-    }
-}
-
-/// Top-level parametric broker specification.
-///
-/// Public callers construct `Spec<SecretPath>` and pass it to `broker-core`.
-/// Inside `broker-core`, [`Spec::try_map`] resolves paths into crate-private
-/// secret material.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Spec<S = SecretPath> {
+#[derive(Debug, Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "P::Secret: Deserialize<'de>")
+)]
+pub struct Spec<P: Phase> {
+    #[serde(default)]
     pub server: ServerSpec,
-    pub storage: StorageSpec<S>,
-    pub ui: UiSpec<S>,
-    pub clients: BTreeMap<ClientName, ClientSpec<S>>,
-    pub credentials: BTreeMap<CredentialId, CredentialSpec<S>>,
+    pub storage: StorageSpec<P>,
+    pub ui: UiSpec<P>,
+    pub clients: BTreeMap<ClientName, ClientSpec<P>>,
+    pub credentials: BTreeMap<CredentialId, CredentialSpec<P>>,
     pub routes: BTreeMap<RoutePrefix, RouteSpec>,
 }
 
-impl<S> Spec<S> {
-    /// Transforms every secret slot `S` into `T`, short-circuiting on the
-    /// first error.
-    pub fn try_map<T, E>(self, mut f: impl FnMut(S) -> Result<T, E>) -> Result<Spec<T>, E> {
-        let storage = StorageSpec {
-            dir: self.storage.dir,
-            key: f(self.storage.key)?,
-        };
-        let ui = UiSpec {
-            public_base_url: self.ui.public_base_url,
-            title: self.ui.title,
-            auth: match self.ui.auth {
-                UiAuthSpec::OperatorToken(s) => UiAuthSpec::OperatorToken(f(s)?),
-                UiAuthSpec::AllowUnauthenticated => UiAuthSpec::AllowUnauthenticated,
-            },
-        };
-        let mut clients = BTreeMap::new();
-        for (name, client) in self.clients {
-            clients.insert(
-                name,
-                ClientSpec {
-                    token: f(client.token)?,
-                    routes: client.routes,
-                },
-            );
-        }
-        let mut credentials = BTreeMap::new();
-        for (id, cred) in self.credentials {
-            let mapped = match cred {
-                CredentialSpec::Static { token, inject } => CredentialSpec::Static {
-                    token: f(token)?,
-                    inject,
-                },
-                CredentialSpec::OAuth {
-                    endpoints,
-                    client,
-                    scopes,
-                    redirect_uri,
-                    extra_auth_params,
-                } => {
-                    let mapped_client = match client {
-                        OAuthClientSpec::Static {
-                            client_id,
-                            client_secret,
-                        } => OAuthClientSpec::Static {
-                            client_id,
-                            client_secret: client_secret.map(&mut f).transpose()?,
-                        },
-                        OAuthClientSpec::Dcr { client_name } => {
-                            OAuthClientSpec::Dcr { client_name }
-                        }
-                    };
-                    CredentialSpec::OAuth {
-                        endpoints,
-                        client: mapped_client,
-                        scopes,
-                        redirect_uri,
-                        extra_auth_params,
-                    }
-                }
-            };
-            credentials.insert(id, mapped);
-        }
-        Ok(Spec {
-            server: self.server,
-            storage,
-            ui,
-            clients,
-            credentials,
-            routes: self.routes,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct ServerSpec {
     pub proxy_listen: SocketAddr,
     pub ui_listen: SocketAddr,
@@ -426,812 +134,988 @@ pub struct ServerSpec {
     pub connect_timeout_secs: u64,
     pub max_concurrent_proxy_requests: usize,
 }
-
 impl Default for ServerSpec {
     fn default() -> Self {
         Self {
-            proxy_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8090),
-            ui_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8092),
-            refresh_margin_secs: DEFAULT_REFRESH_MARGIN_SECS,
-            pending_auth_ttl_secs: DEFAULT_PENDING_AUTH_TTL_SECS,
-            connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
-            max_concurrent_proxy_requests: DEFAULT_MAX_CONCURRENT_PROXY_REQUESTS,
+            proxy_listen: SocketAddr::from(([127, 0, 0, 1], 8090)),
+            ui_listen: SocketAddr::from(([127, 0, 0, 1], 8092)),
+            refresh_margin_secs: 300,
+            pending_auth_ttl_secs: 600,
+            connect_timeout_secs: 10,
+            max_concurrent_proxy_requests: 256,
         }
     }
 }
 
-/// Mandatory AEAD-encrypted vault storage specification (no plaintext or
-/// in-memory fallback modes).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StorageSpec<S = SecretPath> {
+#[derive(Debug, Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "P::Secret: Deserialize<'de>")
+)]
+pub struct StorageSpec<P: Phase> {
     pub dir: PathBuf,
-    pub key: S,
+    pub key_file: P::Secret,
 }
 
-/// Operator auth UI authentication mode (strict XOR enforced by enum).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UiAuthSpec<S = SecretPath> {
-    OperatorToken(S),
-    AllowUnauthenticated,
+fn default_ui_title() -> String {
+    "OAuth Broker".to_owned()
+}
+fn default_auth_header() -> HeaderName {
+    AUTHORIZATION
+}
+fn default_dcr_client_name() -> String {
+    "oauth-broker".to_owned()
+}
+fn de_header_name<'de, D: Deserializer<'de>>(d: D) -> Result<HeaderName, D::Error> {
+    HeaderName::from_bytes(String::deserialize(d)?.as_bytes()).map_err(serde::de::Error::custom)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UiSpec<S = SecretPath> {
+#[derive(Debug, Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "P::Secret: Deserialize<'de>")
+)]
+pub struct UiSpec<P: Phase> {
     pub public_base_url: PublicBaseUrl,
+    #[serde(default = "default_ui_title")]
     pub title: String,
-    pub auth: UiAuthSpec<S>,
+    #[serde(default)]
+    pub operator_token_file: Option<P::Secret>,
+    #[serde(default)]
+    pub allow_unauthenticated: bool,
 }
 
-/// Set of routes a proxy client is authorized to invoke.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientRoutes {
-    /// Wildcard access (`["*"]`).
     All,
-    /// Explicit set of allowed route prefixes.
-    AllowList(BTreeSet<RoutePrefix>),
+    Only(BTreeSet<RoutePrefix>),
 }
-
 impl ClientRoutes {
     pub fn allows(&self, prefix: &RoutePrefix) -> bool {
-        match self {
-            Self::All => true,
-            Self::AllowList(set) => set.contains(prefix),
+        matches!(self, Self::All) || matches!(self, Self::Only(set) if set.contains(prefix))
+    }
+}
+impl<'de> Deserialize<'de> for ClientRoutes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let items = Vec::<String>::deserialize(d)?;
+        if items.is_empty() {
+            return Err(serde::de::Error::custom("client routes must not be empty"));
         }
+        if items.iter().any(|s| s == "*") {
+            return (items.len() == 1).then_some(Self::All).ok_or_else(|| {
+                serde::de::Error::custom("wildcard '*' cannot combine with prefixes")
+            });
+        }
+        items
+            .into_iter()
+            .map(|raw| RoutePrefix::from_str(&raw).map_err(serde::de::Error::custom))
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map(Self::Only)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientSpec<S = SecretPath> {
-    pub token: S,
+#[derive(Debug, Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "P::Secret: Deserialize<'de>")
+)]
+pub struct ClientSpec<P: Phase> {
+    pub token_file: P::Secret,
     pub routes: ClientRoutes,
 }
 
-/// Outbound HTTP header name and prefix used to inject a static credential.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InjectAs {
-    header: HeaderName,
-    prefix: String,
+    pub header: HeaderName,
+    pub prefix: String,
 }
 
-impl InjectAs {
-    pub fn new(header: HeaderName, prefix: impl Into<String>) -> Result<Self, ConfigError> {
-        let name = header.as_str();
-        if FORBIDDEN_INJECT_HEADERS.contains(&name) {
-            return Err(ConfigError::ForbiddenInjectHeader {
-                header: name.to_string(),
-            });
-        }
-        let prefix = prefix.into();
-        let probe = format!("{prefix}x");
-        if HeaderValue::from_str(&probe).is_err() {
-            return Err(ConfigError::InvalidInjectPrefix);
-        }
-        Ok(Self { header, prefix })
-    }
-
-    pub fn bearer() -> Self {
-        Self {
-            header: header::AUTHORIZATION,
-            prefix: "Bearer ".to_string(),
-        }
-    }
-
-    pub fn header(&self) -> &HeaderName {
-        &self.header
-    }
-
-    pub fn prefix(&self) -> &str {
-        &self.prefix
-    }
+#[derive(Debug, Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "P::Secret: Deserialize<'de>")
+)]
+pub struct StaticCredential<P: Phase> {
+    pub token_file: P::Secret,
+    #[serde(default = "default_auth_header", deserialize_with = "de_header_name")]
+    pub header: HeaderName,
+    #[serde(default)]
+    pub prefix: Option<String>,
 }
-
-impl Default for InjectAs {
-    fn default() -> Self {
-        Self::bearer()
+impl<P: Phase> StaticCredential<P> {
+    pub fn effective_prefix(&self) -> &str {
+        self.prefix
+            .as_deref()
+            .unwrap_or(if self.header == AUTHORIZATION {
+                "Bearer "
+            } else {
+                ""
+            })
+    }
+    pub fn inject_as(&self) -> InjectAs {
+        InjectAs {
+            header: self.header.clone(),
+            prefix: self.effective_prefix().to_owned(),
+        }
     }
 }
 
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EndpointSource {
+/// Captures any leftover keys from `#[serde(flatten)]` and fails deserialization.
+#[derive(Clone, Copy, Debug, Default)]
+struct DenyUnknown;
+impl<'de> Deserialize<'de> for DenyUnknown {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = DenyUnknown;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("no unknown fields")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> Result<Self::Value, A::Error> {
+                match m.next_key::<String>()? {
+                    Some(k) => Err(serde::de::Error::unknown_field(&k, &[])),
+                    None => Ok(DenyUnknown),
+                }
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OAuthCommon {
+    #[serde(alias = "authorization_endpoint")]
+    pub auth_url: Option<OutboundUrl>,
+    #[serde(alias = "token_endpoint")]
+    pub token_url: Option<OutboundUrl>,
+    #[serde(alias = "revocation_endpoint")]
+    pub revocation_url: Option<OutboundUrl>,
+    #[serde(alias = "registration_endpoint")]
+    pub registration_url: Option<OutboundUrl>,
+    pub auth_server: Option<OutboundUrl>,
+    pub resource: Option<OutboundUrl>,
+    pub scopes: Vec<String>,
+    pub redirect_uri: Option<RedirectUrl>,
+    pub extra_auth_params: BTreeMap<String, String>,
+    #[serde(flatten, skip_serializing)]
+    _deny_unknown: DenyUnknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum EndpointMode<'a> {
+    AuthServer(&'a OutboundUrl),
+    Resource(&'a OutboundUrl),
     Explicit {
-        auth_url: OutboundUrl,
-        token_url: OutboundUrl,
-        revocation_url: Option<OutboundUrl>,
-        registration_url: Option<OutboundUrl>,
+        auth_url: &'a OutboundUrl,
+        token_url: &'a OutboundUrl,
+        revocation_url: Option<&'a OutboundUrl>,
+        registration_url: Option<&'a OutboundUrl>,
     },
-    AuthServer(OutboundUrl),
-    Resource(OutboundUrl),
+}
+impl OAuthCommon {
+    pub fn endpoint_mode(&self) -> Option<EndpointMode<'_>> {
+        if let Some(u) = &self.auth_server {
+            return Some(EndpointMode::AuthServer(u));
+        }
+        if let Some(u) = &self.resource {
+            return Some(EndpointMode::Resource(u));
+        }
+        Some(EndpointMode::Explicit {
+            auth_url: self.auth_url.as_ref()?,
+            token_url: self.token_url.as_ref()?,
+            revocation_url: self.revocation_url.as_ref(),
+            registration_url: self.registration_url.as_ref(),
+        })
+    }
+    pub fn effective_redirect_uri(&self, base: &PublicBaseUrl, id: &CredentialId) -> RedirectUrl {
+        self.redirect_uri
+            .clone()
+            .unwrap_or_else(|| base.callback_url(id))
+    }
+    pub fn is_manual_paste(&self) -> bool {
+        self.redirect_uri.is_some()
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OAuthClientSpec<S = SecretPath> {
-    Static {
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", bound(deserialize = "P::Secret: Deserialize<'de>"))]
+pub enum CredentialSpec<P: Phase> {
+    #[serde(rename = "static")]
+    Static(StaticCredential<P>),
+    #[serde(rename = "oauth_static")]
+    OAuthStatic {
+        #[serde(flatten)]
+        common: OAuthCommon,
         client_id: String,
-        client_secret: Option<S>,
+        #[serde(default)]
+        client_secret_file: Option<P::Secret>,
     },
-    Dcr {
+    #[serde(rename = "oauth_dcr")]
+    OAuthDcr {
+        #[serde(flatten)]
+        common: OAuthCommon,
+        #[serde(default = "default_dcr_client_name")]
         client_name: String,
     },
 }
 
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CredentialSpec<S = SecretPath> {
-    Static {
-        token: S,
-        inject: InjectAs,
-    },
-    OAuth {
-        endpoints: EndpointSource,
-        client: OAuthClientSpec<S>,
-        scopes: Vec<String>,
-        redirect_uri: Option<RedirectUrl>,
-        extra_auth_params: BTreeMap<String, String>,
-    },
-}
-
-impl<S> CredentialSpec<S> {
-    /// Returns the outbound HTTP header name injected by this credential.
-    pub fn inject_header(&self) -> HeaderName {
+impl<P: Phase> CredentialSpec<P> {
+    pub fn inject_as(&self) -> InjectAs {
         match self {
-            Self::Static { inject, .. } => inject.header().clone(),
-            Self::OAuth { .. } => header::AUTHORIZATION,
+            Self::Static(s) => s.inject_as(),
+            _ => InjectAs {
+                header: AUTHORIZATION,
+                prefix: "Bearer ".to_owned(),
+            },
         }
     }
-
-    /// Computes the effective OAuth redirect URI for this credential, if OAuth.
-    pub fn effective_redirect_uri(
-        &self,
-        public_base: &PublicBaseUrl,
-        id: &CredentialId,
-    ) -> Option<String> {
+    pub fn kind_str(&self) -> &'static str {
         match self {
-            Self::Static { .. } => None,
-            Self::OAuth { redirect_uri, .. } => Some(match redirect_uri {
-                Some(explicit) => explicit.as_str().to_string(),
-                None => public_base.callback_url(id),
-            }),
+            Self::Static(_) => "static",
+            Self::OAuthStatic { .. } => "oauth_static",
+            Self::OAuthDcr { .. } => "oauth_dcr",
         }
     }
-
-    /// Canonical SHA-256 binding hash over
-    /// `(endpoint_source, client_id_or_dcr_name, effective_redirect_uri, sorted_scopes)`.
-    pub fn binding_hash(&self, public_base: &PublicBaseUrl, id: &CredentialId) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(b"oauth-broker/binding/v1\0");
-
-        match self {
-            Self::Static { inject, .. } => {
-                hash_str(&mut h, "static");
-                hash_str(&mut h, inject.header().as_str());
-                hash_str(&mut h, inject.prefix());
-            }
-            Self::OAuth {
-                endpoints,
-                client,
-                scopes,
-                redirect_uri,
-                ..
-            } => {
-                hash_str(&mut h, "oauth");
-                match endpoints {
-                    EndpointSource::Explicit {
-                        auth_url,
-                        token_url,
-                        revocation_url,
-                        registration_url,
-                    } => {
-                        hash_str(&mut h, "explicit");
-                        hash_str(&mut h, auth_url.as_str());
-                        hash_str(&mut h, token_url.as_str());
-                        hash_opt_str(&mut h, revocation_url.as_ref().map(OutboundUrl::as_str));
-                        hash_opt_str(&mut h, registration_url.as_ref().map(OutboundUrl::as_str));
-                    }
-                    EndpointSource::AuthServer(url) => {
-                        hash_str(&mut h, "auth_server");
-                        hash_str(&mut h, url.as_str());
-                    }
-                    EndpointSource::Resource(url) => {
-                        hash_str(&mut h, "resource");
-                        hash_str(&mut h, url.as_str());
-                    }
-                }
-
-                match client {
-                    OAuthClientSpec::Static { client_id, .. } => {
-                        hash_str(&mut h, "static_client");
-                        hash_str(&mut h, client_id);
-                    }
-                    OAuthClientSpec::Dcr { client_name } => {
-                        hash_str(&mut h, "dcr_client");
-                        hash_str(&mut h, client_name);
-                    }
-                }
-
-                let effective_redirect = match redirect_uri {
-                    Some(explicit) => explicit.as_str().to_string(),
-                    None => public_base.callback_url(id),
-                };
-                hash_str(&mut h, &effective_redirect);
-
-                let sorted_scopes: BTreeSet<&str> = scopes.iter().map(String::as_str).collect();
-                h.update((sorted_scopes.len() as u64).to_be_bytes());
-                for scope in sorted_scopes {
-                    hash_str(&mut h, scope);
-                }
-            }
+    /// Deterministic SHA-256 hash binding vault state to credential config (incl. `extra_auth_params`).
+    pub fn binding_hash(&self, base: &PublicBaseUrl, id: &CredentialId) -> [u8; 32] {
+        #[derive(Serialize)]
+        enum Input<'a> {
+            Static(&'a CredentialId, &'a str, &'a str),
+            OAuthStatic(
+                &'a CredentialId,
+                &'a str,
+                bool,
+                &'a OAuthCommon,
+                RedirectUrl,
+            ),
+            OAuthDcr(&'a CredentialId, &'a str, &'a OAuthCommon, RedirectUrl),
         }
-
-        h.finalize().into()
+        let input = match self {
+            Self::Static(s) => Input::Static(id, s.header.as_str(), s.effective_prefix()),
+            Self::OAuthStatic {
+                common,
+                client_id,
+                client_secret_file,
+            } => Input::OAuthStatic(
+                id,
+                client_id,
+                client_secret_file.is_some(),
+                common,
+                common.effective_redirect_uri(base, id),
+            ),
+            Self::OAuthDcr {
+                common,
+                client_name,
+            } => Input::OAuthDcr(
+                id,
+                client_name,
+                common,
+                common.effective_redirect_uri(base, id),
+            ),
+        };
+        canonical_sha256(b"oauth-broker/binding/v2", &input)
     }
 }
 
-fn hash_str(h: &mut Sha256, s: &str) {
-    h.update((s.len() as u64).to_be_bytes());
-    h.update(s.as_bytes());
-}
-
-fn hash_opt_str(h: &mut Sha256, opt: Option<&str>) {
-    match opt {
-        None => h.update([0u8]),
-        Some(s) => {
-            h.update([1u8]);
-            hash_str(h, s);
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteSpec {
     pub credential: CredentialId,
     pub upstream: OutboundUrl,
+    #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
 }
 
-/// Validates all cross-field security and operational invariants of a
-/// [`Spec<SecretPath>`].
-pub fn validate_spec(spec: &Spec<SecretPath>, creds_dir: Option<&Path>) -> Result<(), ConfigError> {
-    if spec.server.proxy_listen == spec.server.ui_listen {
-        return Err(ConfigError::IdenticalListenAddresses {
-            addr: spec.server.proxy_listen,
-        });
-    }
-    if spec.server.refresh_margin_secs < 1 {
-        return Err(ConfigError::InvalidServerThreshold {
-            field: "refresh_margin_secs",
-            min: 1,
-        });
-    }
-    if spec.server.pending_auth_ttl_secs < 30 {
-        return Err(ConfigError::InvalidServerThreshold {
-            field: "pending_auth_ttl_secs",
-            min: 30,
-        });
-    }
-    if spec.server.connect_timeout_secs < 1 {
-        return Err(ConfigError::InvalidServerThreshold {
-            field: "connect_timeout_secs",
-            min: 1,
-        });
-    }
-    if spec.server.max_concurrent_proxy_requests < 1 {
-        return Err(ConfigError::InvalidServerThreshold {
-            field: "max_concurrent_proxy_requests",
-            min: 1,
-        });
-    }
-
-    if matches!(spec.ui.auth, UiAuthSpec::AllowUnauthenticated)
-        && !spec.server.ui_listen.ip().is_loopback()
-    {
-        return Err(ConfigError::UnauthenticatedUiNonLoopback {
-            addr: spec.server.ui_listen,
-        });
-    }
-
-    if spec.storage.dir.as_os_str().is_empty() {
-        return Err(ConfigError::EmptyStorageDir);
-    }
-    let resolved_key = spec.storage.key.resolve(creds_dir);
-    let norm_dir = normalize_lexical(&spec.storage.dir);
-    let norm_key = normalize_lexical(&resolved_key);
-    if norm_key.starts_with(&norm_dir) {
-        return Err(ConfigError::KeyInsideStorageDir {
-            key: resolved_key,
-            dir: spec.storage.dir.clone(),
-        });
-    }
-    // Best-effort canonical check when paths already exist on disk (catches symlink aliases).
-    if let (Ok(canon_dir), Some(Ok(canon_key_parent))) = (
-        std::fs::canonicalize(&spec.storage.dir),
-        resolved_key.parent().map(std::fs::canonicalize),
-    ) {
-        let canon_key = match resolved_key.file_name() {
-            Some(name) => canon_key_parent.join(name),
-            None => canon_key_parent,
-        };
-        if canon_key.starts_with(&canon_dir) {
-            return Err(ConfigError::KeyInsideStorageDir {
-                key: resolved_key,
-                dir: spec.storage.dir.clone(),
-            });
-        }
-    }
-
-    if spec.clients.is_empty() {
-        return Err(ConfigError::NoClients);
-    }
-    if spec.routes.is_empty() {
-        return Err(ConfigError::NoRoutes);
-    }
-
-    for (client_name, client) in &spec.clients {
-        if let ClientRoutes::AllowList(allowed) = &client.routes {
-            if allowed.is_empty() {
-                return Err(ConfigError::EmptyClientRoutes {
-                    client: client_name.clone(),
-                });
-            }
-            for prefix in allowed {
-                if !spec.routes.contains_key(prefix) {
-                    return Err(ConfigError::UnknownClientRoute {
-                        client: client_name.clone(),
-                        route: prefix.clone(),
-                    });
-                }
-            }
-        }
-    }
-
-    for (cred_id, cred) in &spec.credentials {
-        if let CredentialSpec::OAuth {
-            endpoints,
-            client,
-            scopes,
-            extra_auth_params,
-            ..
-        } = cred
-        {
-            match client {
-                OAuthClientSpec::Static {
-                    client_id,
-                    client_secret,
-                } => {
-                    if client_id.trim().is_empty() {
-                        return Err(ConfigError::EmptyOAuthField {
-                            credential: cred_id.clone(),
-                            field: "client_id",
-                        });
-                    }
-                    if client_secret.is_some() && matches!(endpoints, EndpointSource::Resource(_)) {
-                        return Err(ConfigError::ConfidentialClientWithResourceDiscovery {
-                            credential: cred_id.clone(),
-                        });
-                    }
-                }
-                OAuthClientSpec::Dcr { client_name } => {
-                    if client_name.trim().is_empty() {
-                        return Err(ConfigError::EmptyOAuthField {
-                            credential: cred_id.clone(),
-                            field: "client_name",
-                        });
-                    }
-                    if matches!(
-                        endpoints,
-                        EndpointSource::Explicit {
-                            registration_url: None,
-                            ..
-                        }
-                    ) {
-                        return Err(ConfigError::DcrRequiresRegistrationUrl {
-                            credential: cred_id.clone(),
-                        });
-                    }
-                }
-            }
-
-            for param in extra_auth_params.keys() {
-                if param.is_empty()
-                    || RESERVED_AUTH_PARAMS
-                        .iter()
-                        .any(|reserved| reserved.eq_ignore_ascii_case(param))
-                {
-                    return Err(ConfigError::ReservedAuthParam {
-                        credential: cred_id.clone(),
-                        param: param.clone(),
-                    });
-                }
-            }
-
-            for scope in scopes {
-                if scope.is_empty() || scope.chars().any(char::is_whitespace) {
-                    return Err(ConfigError::InvalidScope {
-                        credential: cred_id.clone(),
-                        scope: scope.clone(),
-                    });
-                }
-            }
-        }
-    }
-
-    for (prefix, route) in &spec.routes {
-        let Some(cred) = spec.credentials.get(&route.credential) else {
-            return Err(ConfigError::UnknownRouteCredential {
-                route: prefix.clone(),
-                credential: route.credential.clone(),
-            });
-        };
-        let inject_header = cred.inject_header();
-        for (raw_name, raw_val) in &route.extra_headers {
-            let header_name = HeaderName::from_bytes(raw_name.as_bytes()).map_err(|_| {
-                ConfigError::InvalidExtraHeaderName {
-                    route: prefix.clone(),
-                    header: raw_name.clone(),
-                }
-            })?;
-            HeaderValue::from_str(raw_val).map_err(|_| ConfigError::InvalidExtraHeaderValue {
-                route: prefix.clone(),
-                header: raw_name.clone(),
-            })?;
-            if FORBIDDEN_ROUTE_EXTRA_HEADERS.contains(&header_name.as_str()) {
-                return Err(ConfigError::ForbiddenExtraHeader {
-                    route: prefix.clone(),
-                    header: raw_name.clone(),
-                });
-            }
-            if header_name == inject_header {
-                return Err(ConfigError::ExtraHeaderCollidesWithInject {
-                    route: prefix.clone(),
-                    credential: route.credential.clone(),
-                    header: raw_name.clone(),
-                });
-            }
-        }
-    }
-
-    Ok(())
-}
-
 fn normalize_lexical(path: &Path) -> PathBuf {
-    let base = if path.is_absolute() {
+    let abs = if path.is_absolute() {
         path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
     } else {
-        path.to_path_buf()
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
     };
-
     let mut out = PathBuf::new();
-    for comp in base.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
+    for c in abs.components() {
+        match c {
             Component::CurDir => {}
-            Component::Normal(part) => out.push(part),
             Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
-                }
+                out.pop();
             }
+            other => out.push(other.as_os_str()),
         }
     }
     out
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let lex = normalize_lexical(path);
+    let (mut cur, mut tail) = (lex.as_path(), Vec::new());
+    loop {
+        if let Ok(mut canon) = fs::canonicalize(cur) {
+            tail.into_iter().rev().for_each(|part| canon.push(part));
+            return canon;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(n), Some(p)) => {
+                tail.push(n.to_os_string());
+                cur = p;
+            }
+            _ => return lex,
+        }
+    }
+}
+
+fn path_inside_dir(dir: &Path, cand: &Path) -> bool {
+    normalize_lexical(cand).starts_with(normalize_lexical(dir))
+        || canonicalize_best_effort(cand).starts_with(canonicalize_best_effort(dir))
+}
+
+fn validate_oauth(
+    id: &CredentialId,
+    c: &OAuthCommon,
+    dcr: bool,
+    conf: bool,
+) -> Result<(), ConfigError> {
+    let exp = c.auth_url.is_some()
+        || c.token_url.is_some()
+        || c.revocation_url.is_some()
+        || c.registration_url.is_some();
+    let n =
+        usize::from(c.auth_server.is_some()) + usize::from(c.resource.is_some()) + usize::from(exp);
+    ensure(
+        n == 1,
+        format!("credentials.{id}: set exactly one endpoint mode"),
+    )?;
+    ensure(
+        !(c.resource.is_some() && conf),
+        format!("credentials.{id}: secret forbidden with resource"),
+    )?;
+    if exp {
+        ensure(
+            c.auth_url.is_some() && c.token_url.is_some(),
+            format!("credentials.{id}: need auth_url+token_url"),
+        )?;
+        ensure(
+            !dcr || c.registration_url.is_some(),
+            format!("credentials.{id}: dcr needs registration_url"),
+        )?;
+        ensure(
+            dcr || c.registration_url.is_none(),
+            format!("credentials.{id}: static forbids registration_url"),
+        )?;
+    }
+    for s in &c.scopes {
+        let ok = !s.is_empty() && !s.chars().any(|ch| ch.is_whitespace() || ch.is_control());
+        ensure(ok, format!("credentials.{id}: invalid scope '{s}'"))?;
+    }
+    for k in c.extra_auth_params.keys() {
+        let reserved = RESERVED_AUTH_PARAMS
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(k));
+        ensure(
+            !k.trim().is_empty() && !reserved,
+            format!("credentials.{id}: invalid param '{k}'"),
+        )?;
+    }
+    Ok(())
+}
+
+impl Spec<Parsed> {
+    pub fn validate(&self, creds_dir: Option<&Path>) -> Result<(), ConfigError> {
+        let s = &self.server;
+        ensure(
+            s.proxy_listen != s.ui_listen,
+            "proxy_listen and ui_listen must differ",
+        )?;
+        ensure(
+            s.refresh_margin_secs >= 1,
+            "refresh_margin_secs must be >= 1",
+        )?;
+        ensure(
+            (30..=3600).contains(&s.pending_auth_ttl_secs),
+            "pending_auth_ttl_secs not in 30..=3600",
+        )?;
+        ensure(
+            s.connect_timeout_secs >= 1,
+            "connect_timeout_secs must be >= 1",
+        )?;
+        ensure(
+            s.max_concurrent_proxy_requests >= 1,
+            "max_concurrent_proxy_requests < 1",
+        )?;
+        non_empty_path(&self.storage.dir, "storage.dir")?;
+        non_empty_path(self.storage.key_file.as_path(), "storage.key_file")?;
+        let key_res = self.storage.key_file.resolve(creds_dir);
+        let inside = path_inside_dir(&self.storage.dir, &key_res)
+            || path_inside_dir(&self.storage.dir, self.storage.key_file.as_path());
+        ensure(
+            !inside,
+            "storage.key_file must be strictly outside storage.dir",
+        )?;
+        ensure(
+            !self.ui.title.trim().is_empty(),
+            "ui.title must not be blank",
+        )?;
+        match (&self.ui.operator_token_file, self.ui.allow_unauthenticated) {
+            (Some(p), false) => non_empty_path(p.as_path(), "ui.operator_token_file")?,
+            (None, true) => ensure(
+                s.ui_listen.ip().is_loopback(),
+                "allow_unauthenticated needs loopback",
+            )?,
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "ui: XOR operator_token_file / allow_unauthenticated".into(),
+                ))
+            }
+        }
+        ensure(!self.clients.is_empty(), "clients must not be empty")?;
+        ensure(!self.routes.is_empty(), "routes must not be empty")?;
+        for (name, c) in &self.clients {
+            non_empty_path(
+                c.token_file.as_path(),
+                &format!("clients.{name}.token_file"),
+            )?;
+            if let ClientRoutes::Only(ps) = &c.routes {
+                for p in ps {
+                    ensure(
+                        self.routes.contains_key(p),
+                        format!("clients.{name}: unknown route '{p}'"),
+                    )?;
+                }
+            }
+        }
+        for (id, cred) in &self.credentials {
+            match cred {
+                CredentialSpec::Static(st) => {
+                    non_empty_path(
+                        st.token_file.as_path(),
+                        &format!("credentials.{id}.token_file"),
+                    )?;
+                    ensure(
+                        !FORBIDDEN_INJECT_HEADERS.contains(&st.header.as_str()),
+                        format!("credentials.{id}: forbidden header"),
+                    )?;
+                    HeaderValue::from_str(&format!("{}x", st.effective_prefix())).map_err(
+                        |_| ConfigError::Invalid(format!("credentials.{id}: invalid prefix")),
+                    )?;
+                }
+                CredentialSpec::OAuthStatic {
+                    common,
+                    client_id,
+                    client_secret_file,
+                } => {
+                    ensure(
+                        !client_id.trim().is_empty(),
+                        format!("credentials.{id}: blank client_id"),
+                    )?;
+                    if let Some(p) = client_secret_file {
+                        non_empty_path(
+                            p.as_path(),
+                            &format!("credentials.{id}.client_secret_file"),
+                        )?;
+                    }
+                    validate_oauth(id, common, false, client_secret_file.is_some())?;
+                }
+                CredentialSpec::OAuthDcr {
+                    common,
+                    client_name,
+                } => {
+                    ensure(
+                        !client_name.trim().is_empty(),
+                        format!("credentials.{id}: blank client_name"),
+                    )?;
+                    validate_oauth(id, common, true, false)?;
+                }
+            }
+        }
+        for (prefix, route) in &self.routes {
+            let cred = self.credentials.get(&route.credential).ok_or_else(|| {
+                ConfigError::Invalid(format!("routes.{prefix}: unknown credential"))
+            })?;
+            CleanPath::parse(route.upstream.as_url().path()).map_err(|e| {
+                ConfigError::Invalid(format!("routes.{prefix}: bad upstream path: {e}"))
+            })?;
+            let inject_hdr = cred.inject_as().header;
+            for (k, v) in &route.extra_headers {
+                let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
+                    ConfigError::Invalid(format!("routes.{prefix}: bad header '{k}'"))
+                })?;
+                HeaderValue::from_str(v).map_err(|_| {
+                    ConfigError::Invalid(format!("routes.{prefix}: bad header value"))
+                })?;
+                let bad = FORBIDDEN_INJECT_HEADERS.contains(&name.as_str())
+                    || matches!(name.as_str(), "authorization" | "cookie")
+                    || name == inject_hdr;
+                ensure(
+                    !bad,
+                    format!("routes.{prefix}: forbidden extra_header '{name}'"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-destructively verifies `storage.dir` (if present) and every secret file
+    /// without opening `state.sealed` or acquiring `vault.lock`.
+    pub fn check_secret_files(&self, creds_dir: Option<&Path>) -> Result<(), ConfigError> {
+        match fs::symlink_metadata(&self.storage.dir) {
+            Ok(m) => ensure(
+                !m.file_type().is_symlink() && m.is_dir(),
+                "storage.dir must be non-symlink dir",
+            )?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(ConfigError::Invalid(format!(
+                    "cannot inspect storage.dir: {e}"
+                )))
+            }
+        }
+        let _ = load_secrets(self, creds_dir)?;
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Consumed by Stage 2 runtime startup.
+    pub(crate) fn load(self, creds_dir: Option<&Path>) -> Result<Spec<Loaded>, ConfigError> {
+        self.validate(creds_dir)?;
+        load_secrets(&self, creds_dir)
+    }
+}
+
+fn load_min_token(
+    p: &SecretPath,
+    dir: Option<&Path>,
+    field: &str,
+) -> Result<zeroize::Zeroizing<String>, ConfigError> {
+    let tok = read_secret_text(p, dir).map_err(sec_err(field))?;
+    ensure(
+        tok.len() >= MIN_TOKEN_BYTES,
+        format!("{field}: must be >= {MIN_TOKEN_BYTES} bytes"),
+    )?;
+    Ok(tok)
+}
+
+fn load_secrets(parsed: &Spec<Parsed>, dir: Option<&Path>) -> Result<Spec<Loaded>, ConfigError> {
+    let raw_key =
+        read_secret_file(&parsed.storage.key_file, dir).map_err(sec_err("storage.key_file"))?;
+    let vault_key = parse_vault_key(&raw_key).map_err(sec_err("storage.key_file"))?;
+    let op_tok = parsed
+        .ui
+        .operator_token_file
+        .as_ref()
+        .map(|p| {
+            load_min_token(p, dir, "ui.operator_token_file")
+                .map(|t| LoadedSecret::Operator(Secret::new(t)))
+        })
+        .transpose()?;
+
+    let mut clients = BTreeMap::new();
+    for (name, c) in &parsed.clients {
+        let tok = load_min_token(&c.token_file, dir, &format!("clients.{name}.token_file"))?;
+        clients.insert(
+            name.clone(),
+            ClientSpec {
+                token_file: LoadedSecret::InboundClient(Secret::new(tok)),
+                routes: c.routes.clone(),
+            },
+        );
+    }
+    let pairs: Vec<_> = clients
+        .iter()
+        .map(|(n, c)| match &c.token_file {
+            LoadedSecret::InboundClient(s) => (
+                n.as_str().to_owned(),
+                s.expose(ExposeWitness::for_wire()).as_bytes(),
+            ),
+            _ => unreachable!(),
+        })
+        .collect();
+    KeyedVerifier::new(pairs).map_err(sec_err("clients"))?;
+
+    let mut credentials = BTreeMap::new();
+    for (id, cred) in &parsed.credentials {
+        let loaded = match cred {
+            CredentialSpec::Static(s) => {
+                let f = format!("credentials.{id}.token_file");
+                let tok = read_secret_text(&s.token_file, dir).map_err(sec_err(&f))?;
+                HeaderValue::from_str(&format!("{}{}", s.effective_prefix(), &*tok))
+                    .map_err(|_| ConfigError::Invalid(format!("{f}: invalid HTTP header value")))?;
+                CredentialSpec::Static(StaticCredential {
+                    token_file: LoadedSecret::StaticToken(Secret::new(tok)),
+                    header: s.header.clone(),
+                    prefix: s.prefix.clone(),
+                })
+            }
+            CredentialSpec::OAuthStatic {
+                common,
+                client_id,
+                client_secret_file,
+            } => {
+                let sec = client_secret_file
+                    .as_ref()
+                    .map(|p| {
+                        read_secret_text(p, dir)
+                            .map_err(sec_err(format!("credentials.{id}.client_secret_file")))
+                            .map(|t| LoadedSecret::OAuthClientSecret(Secret::new(t)))
+                    })
+                    .transpose()?;
+                CredentialSpec::OAuthStatic {
+                    common: common.clone(),
+                    client_id: client_id.clone(),
+                    client_secret_file: sec,
+                }
+            }
+            CredentialSpec::OAuthDcr {
+                common,
+                client_name,
+            } => CredentialSpec::OAuthDcr {
+                common: common.clone(),
+                client_name: client_name.clone(),
+            },
+        };
+        credentials.insert(id.clone(), loaded);
+    }
+
+    Ok(Spec {
+        server: parsed.server.clone(),
+        storage: StorageSpec {
+            dir: parsed.storage.dir.clone(),
+            key_file: LoadedSecret::VaultKey(vault_key),
+        },
+        ui: UiSpec {
+            public_base_url: parsed.ui.public_base_url.clone(),
+            title: parsed.ui.title.clone(),
+            operator_token_file: op_tok,
+            allow_unauthenticated: parsed.ui.allow_unauthenticated,
+        },
+        clients,
+        credentials,
+        routes: parsed.routes.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
+
+    use tempfile::tempdir;
+
     use super::*;
 
-    fn sample_spec() -> Spec<SecretPath> {
-        let mut clients = BTreeMap::new();
-        clients.insert(
-            ClientName::parse("agent_1").unwrap(),
-            ClientSpec {
-                token: SecretPath::new("/run/creds/client.tok").unwrap(),
-                routes: ClientRoutes::All,
-            },
-        );
+    const HOMELAB_SAMPLE_TOML: &str = r#"
+[server]
+proxy_listen = "0.0.0.0:8090"
+ui_listen = "127.0.0.1:8092"
+refresh_margin_secs = 300
+pending_auth_ttl_secs = 600
+connect_timeout_secs = 10
+max_concurrent_proxy_requests = 256
 
-        let mut credentials = BTreeMap::new();
-        credentials.insert(
-            CredentialId::parse("static_api").unwrap(),
-            CredentialSpec::Static {
-                token: SecretPath::new("/run/creds/static.tok").unwrap(),
-                inject: InjectAs::new(HeaderName::from_static("x-api-key"), "").unwrap(),
-            },
-        );
-        credentials.insert(
-            CredentialId::parse("oauth_main").unwrap(),
-            CredentialSpec::OAuth {
-                endpoints: EndpointSource::AuthServer(
-                    OutboundUrl::parse("https://accounts.example.com").unwrap(),
-                ),
-                client: OAuthClientSpec::Static {
-                    client_id: "cid-1".into(),
-                    client_secret: Some(SecretPath::new("/run/creds/oauth.sec").unwrap()),
-                },
-                scopes: vec!["write".into(), "read".into()],
-                redirect_uri: None,
-                extra_auth_params: BTreeMap::from([("prompt".into(), "consent".into())]),
-            },
-        );
+[storage]
+dir = "/var/lib/oauth-broker/vault"
+key_file = "storage.key"
 
-        let mut routes = BTreeMap::new();
-        routes.insert(
-            RoutePrefix::parse("/api").unwrap(),
-            RouteSpec {
-                credential: CredentialId::parse("static_api").unwrap(),
-                upstream: OutboundUrl::parse("https://api.example.com/v1").unwrap(),
-                extra_headers: BTreeMap::from([("X-Trace".into(), "broker".into())]),
-            },
-        );
-        routes.insert(
-            RoutePrefix::parse("/oauth").unwrap(),
-            RouteSpec {
-                credential: CredentialId::parse("oauth_main").unwrap(),
-                upstream: OutboundUrl::parse("https://oauth-api.example.com").unwrap(),
-                extra_headers: BTreeMap::new(),
-            },
-        );
+[ui]
+public_base_url = "https://homelab.example.ts.net"
+title = "Homelab OAuth Broker"
+operator_token_file = "operator.token"
 
-        Spec {
-            server: ServerSpec::default(),
-            storage: StorageSpec {
-                dir: PathBuf::from("/var/lib/oauth-broker"),
-                key: SecretPath::new("/run/creds/vault.key").unwrap(),
-            },
-            ui: UiSpec {
-                public_base_url: PublicBaseUrl::parse("https://auth.example.com").unwrap(),
-                title: "Broker".into(),
-                auth: UiAuthSpec::OperatorToken(SecretPath::new("/run/creds/op.tok").unwrap()),
-            },
-            clients,
-            credentials,
-            routes,
-        }
+[clients.claude]
+token_file = "claude.token"
+routes = ["/google-personal/drive", "/slack-work", "/notion-work", "/static"]
+
+[clients.admin]
+token_file = "admin.token"
+routes = ["*"]
+
+[credentials.static-api]
+type = "static"
+token_file = "static-api.token"
+header = "X-API-Key"
+prefix = ""
+
+[credentials.google-personal]
+type = "oauth_static"
+auth_server = "https://accounts.google.com"
+client_id = "google-client-id"
+client_secret_file = "google.client_secret"
+scopes = ["https://www.googleapis.com/auth/drive.readonly"]
+extra_auth_params = { access_type = "offline", prompt = "consent" }
+
+[credentials.slack-work]
+type = "oauth_static"
+resource = "https://mcp.slack.com/mcp"
+client_id = "slack-client-id"
+redirect_uri = "http://localhost:3118/oauth/callback"
+
+[credentials.notion-work]
+type = "oauth_dcr"
+resource = "https://mcp.notion.com/mcp"
+client_name = "homelab-oauth-broker"
+
+[routes."/static"]
+credential = "static-api"
+upstream = "https://static.example.com/api"
+extra_headers = { "X-Forwarded-Service" = "static-api" }
+
+[routes."/google-personal/drive"]
+credential = "google-personal"
+upstream = "https://drivemcp.googleapis.com/mcp/v1self"
+
+[routes."/slack-work"]
+credential = "slack-work"
+upstream = "https://mcp.slack.com/mcp"
+
+[routes."/notion-work"]
+credential = "notion-work"
+upstream = "https://mcp.notion.com/mcp"
+"#;
+
+    fn sample() -> Spec<Parsed> {
+        toml::from_str(HOMELAB_SAMPLE_TOML).unwrap()
     }
 
     #[test]
-    fn valid_spec_passes() {
-        let spec = sample_spec();
-        assert!(validate_spec(&spec, None).is_ok());
-    }
-
-    #[test]
-    fn domain_id_and_route_prefix_validation() {
-        assert!(CredentialId::parse("abc_123-XYZ").is_ok());
-        assert!(CredentialId::parse("").is_err());
-        assert!(CredentialId::parse(&"a".repeat(65)).is_err());
-        assert!(CredentialId::parse("bad/id").is_err());
-        assert!(ClientName::parse("client-01").is_ok());
-        assert!(ClientName::parse("client.01").is_err());
-
-        assert!(RoutePrefix::parse("/").is_ok());
-        assert!(RoutePrefix::parse("/api/v1").is_ok());
-        assert!(RoutePrefix::parse("api").is_err());
-        assert!(RoutePrefix::parse("/api/").is_err());
-        assert!(RoutePrefix::parse("/api/../secret").is_err());
-        assert!(RoutePrefix::parse("/api?a=1").is_err());
-        assert!(RoutePrefix::parse("/api#frag").is_err());
-        assert!(RoutePrefix::parse("/api v1").is_err());
-    }
-
-    #[test]
-    fn inject_as_rejects_forbidden_headers_and_bad_prefix() {
-        for bad in FORBIDDEN_INJECT_HEADERS {
-            let hdr = HeaderName::from_bytes(bad.as_bytes()).unwrap();
-            assert!(InjectAs::new(hdr, "Bearer ").is_err());
-        }
-        assert!(InjectAs::new(header::AUTHORIZATION, "Bearer ").is_ok());
-        assert!(InjectAs::new(HeaderName::from_static("x-api-key"), "bad\r\n").is_err());
-    }
-
-    #[test]
-    fn validate_spec_catches_all_security_violations() {
-        // Identical listen addresses.
-        let mut s = sample_spec();
-        s.server.ui_listen = s.server.proxy_listen;
-        assert!(matches!(
-            validate_spec(&s, None),
-            Err(ConfigError::IdenticalListenAddresses { .. })
-        ));
-
-        // Unauthenticated UI on non-loopback rejected, loopback accepted.
-        let mut s = sample_spec();
-        s.ui.auth = UiAuthSpec::AllowUnauthenticated;
-        assert!(validate_spec(&s, None).is_ok());
-        s.server.ui_listen = "0.0.0.0:8092".parse().unwrap();
-        assert!(matches!(
-            validate_spec(&s, None),
-            Err(ConfigError::UnauthenticatedUiNonLoopback { .. })
-        ));
-
-        // Storage key inside storage dir (direct, via `..`, and via creds_dir).
-        let mut s = sample_spec();
-        s.storage.key = SecretPath::new("/var/lib/oauth-broker/storage.key").unwrap();
-        assert!(matches!(
-            validate_spec(&s, None),
-            Err(ConfigError::KeyInsideStorageDir { .. })
-        ));
-
-        let mut s = sample_spec();
-        s.storage.key = SecretPath::new("/var/lib/oauth-broker/sub/../vault.key").unwrap();
-        assert!(matches!(
-            validate_spec(&s, None),
-            Err(ConfigError::KeyInsideStorageDir { .. })
-        ));
-
-        let mut s = sample_spec();
-        s.storage.key = SecretPath::new("vault.key").unwrap();
-        assert!(matches!(
-            validate_spec(&s, Some(Path::new("/var/lib/oauth-broker"))),
-            Err(ConfigError::KeyInsideStorageDir { .. })
-        ));
-        // Sibling directory sharing string prefix must NOT false-positive!
-        assert!(validate_spec(&s, Some(Path::new("/var/lib/oauth-broker-keys"))).is_ok());
-
-        // Confidential OAuth client with Resource discovery forbidden.
-        let mut s = sample_spec();
-        if let Some(CredentialSpec::OAuth { endpoints, .. }) = s
-            .credentials
-            .get_mut(&CredentialId::parse("oauth_main").unwrap())
-        {
-            *endpoints =
-                EndpointSource::Resource(OutboundUrl::parse("https://api.example.com").unwrap());
-        }
-        assert!(matches!(
-            validate_spec(&s, None),
-            Err(ConfigError::ConfidentialClientWithResourceDiscovery { .. })
-        ));
-
-        // DCR with Explicit endpoints requires registration_url.
-        let mut s = sample_spec();
-        s.credentials.insert(
-            CredentialId::parse("dcr_bad").unwrap(),
-            CredentialSpec::OAuth {
-                endpoints: EndpointSource::Explicit {
-                    auth_url: OutboundUrl::parse("https://idp.example.com/auth").unwrap(),
-                    token_url: OutboundUrl::parse("https://idp.example.com/token").unwrap(),
-                    revocation_url: None,
-                    registration_url: None,
-                },
-                client: OAuthClientSpec::Dcr {
-                    client_name: "broker".into(),
-                },
-                scopes: vec![],
-                redirect_uri: None,
-                extra_auth_params: BTreeMap::new(),
-            },
-        );
-        assert!(matches!(
-            validate_spec(&s, None),
-            Err(ConfigError::DcrRequiresRegistrationUrl { .. })
-        ));
-
-        // Reserved auth params rejected (case-insensitive).
-        for reserved in RESERVED_AUTH_PARAMS {
-            let mut s = sample_spec();
-            if let Some(CredentialSpec::OAuth {
-                extra_auth_params, ..
-            }) = s
-                .credentials
-                .get_mut(&CredentialId::parse("oauth_main").unwrap())
-            {
-                extra_auth_params.insert(reserved.to_ascii_uppercase(), "x".into());
-            }
-            assert!(matches!(
-                validate_spec(&s, None),
-                Err(ConfigError::ReservedAuthParam { .. })
-            ));
-        }
-
-        // Route extra_headers colliding with InjectAs.header rejected.
-        let mut s = sample_spec();
-        s.routes
-            .get_mut(&RoutePrefix::parse("/api").unwrap())
-            .unwrap()
-            .extra_headers
-            .insert("X-API-Key".into(), "override".into());
-        assert!(matches!(
-            validate_spec(&s, None),
-            Err(ConfigError::ExtraHeaderCollidesWithInject { .. })
-        ));
-
-        // Forbidden extra_headers (Cookie, Authorization, Host, Connection).
-        for forbidden in ["Cookie", "Authorization", "Host", "Connection"] {
-            let mut s = sample_spec();
-            s.routes
-                .get_mut(&RoutePrefix::parse("/api").unwrap())
-                .unwrap()
-                .extra_headers
-                .insert(forbidden.into(), "val".into());
-            assert!(matches!(
-                validate_spec(&s, None),
-                Err(ConfigError::ForbiddenExtraHeader { .. })
-            ));
-        }
-
-        // Unknown client allowlist route rejected.
-        let mut s = sample_spec();
-        s.clients.insert(
-            ClientName::parse("restricted").unwrap(),
-            ClientSpec {
-                token: SecretPath::new("/run/creds/r.tok").unwrap(),
-                routes: ClientRoutes::AllowList(BTreeSet::from([
-                    RoutePrefix::parse("/missing").unwrap()
-                ])),
-            },
-        );
-        assert!(matches!(
-            validate_spec(&s, None),
-            Err(ConfigError::UnknownClientRoute { .. })
-        ));
-
-        // Server thresholds.
-        let mut s = sample_spec();
-        s.server.pending_auth_ttl_secs = 29;
-        assert!(matches!(
-            validate_spec(&s, None),
-            Err(ConfigError::InvalidServerThreshold {
-                field: "pending_auth_ttl_secs",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn binding_hash_is_canonical_over_scopes_and_redirect() {
-        let base1 = PublicBaseUrl::parse("https://auth1.example.com").unwrap();
-        let base2 = PublicBaseUrl::parse("https://auth2.example.com").unwrap();
-        let id = CredentialId::parse("svc").unwrap();
-
-        let mk = |scopes: Vec<&str>, redirect_uri: Option<RedirectUrl>| CredentialSpec::<
-            SecretPath,
-        >::OAuth {
-            endpoints: EndpointSource::AuthServer(
-                OutboundUrl::parse("https://idp.example.com").unwrap(),
-            ),
-            client: OAuthClientSpec::Static {
-                client_id: "cid".into(),
-                client_secret: None,
-            },
-            scopes: scopes.into_iter().map(String::from).collect(),
-            redirect_uri,
-            extra_auth_params: BTreeMap::new(),
+    fn parses_and_validates_homelab_and_explicit_alias_configs() {
+        let spec = sample();
+        spec.validate(None).unwrap();
+        assert_eq!(spec.credentials.len(), 4);
+        assert_eq!(spec.routes.len(), 4);
+        let slack_id = CredentialId::from_str("slack-work").unwrap();
+        let CredentialSpec::OAuthStatic { common, .. } = &spec.credentials[&slack_id] else {
+            panic!("expected oauth_static");
         };
+        assert!(common.is_manual_paste());
 
-        // Scope order independence.
-        let c1 = mk(vec!["a", "b"], None);
-        let c2 = mk(vec!["b", "a"], None);
-        assert_eq!(c1.binding_hash(&base1, &id), c2.binding_hash(&base1, &id));
-
-        // Different public_base_url changes hash when redirect_uri is None.
-        assert_ne!(c1.binding_hash(&base1, &id), c1.binding_hash(&base2, &id));
-
-        // Explicit redirect_uri decouples hash from public_base_url.
-        let explicit = mk(
-            vec!["a", "b"],
-            Some(RedirectUrl::parse("http://localhost:3118/oauth/callback").unwrap()),
+        let explicit_toml = r#"
+[storage]
+dir = "/var/lib/oauth-broker/vault"
+key_file = "storage.key"
+[ui]
+public_base_url = "https://auth.example.com"
+allow_unauthenticated = true
+[clients.c]
+token_file = "c.token"
+routes = ["*"]
+[credentials.dcr]
+type = "oauth_dcr"
+authorization_endpoint = "https://idp.example.com/authorize"
+token_endpoint = "https://idp.example.com/token"
+registration_endpoint = "https://idp.example.com/register"
+[credentials.bearer]
+type = "static"
+token_file = "b.token"
+[credentials.key]
+type = "static"
+token_file = "k.token"
+header = "X-API-Key"
+[routes."/dcr"]
+credential = "dcr"
+upstream = "https://api.example.com/v1"
+"#;
+        let exp: Spec<Parsed> = toml::from_str(explicit_toml).unwrap();
+        exp.validate(None).unwrap();
+        assert_eq!(
+            exp.credentials[&CredentialId::from_str("bearer").unwrap()]
+                .inject_as()
+                .prefix,
+            "Bearer "
         );
         assert_eq!(
-            explicit.binding_hash(&base1, &id),
-            explicit.binding_hash(&base2, &id)
+            exp.credentials[&CredentialId::from_str("key").unwrap()]
+                .inject_as()
+                .prefix,
+            ""
         );
     }
 
     #[test]
-    fn spec_try_map_transforms_every_secret_slot() {
-        let spec = sample_spec();
-        let mut count = 0usize;
-        let mapped = spec
-            .try_map(|p| -> Result<String, ()> {
-                count += 1;
-                Ok(p.to_string())
-            })
-            .unwrap();
-        // storage.key + ui.auth + 1 client + 1 static cred + 1 oauth client_secret = 5
-        assert_eq!(count, 5);
-        assert_eq!(mapped.storage.key, "/run/creds/vault.key");
+    fn denies_unknown_fields_in_every_section_and_credential_variant() {
+        for (needle, replacement) in [
+            (
+                "connect_timeout_secs = 10",
+                "connect_timeout_secs = 10\nbogus = 1",
+            ),
+            (
+                "key_file = \"storage.key\"",
+                "key_file = \"storage.key\"\nbogus = 1",
+            ),
+            (
+                "title = \"Homelab OAuth Broker\"",
+                "title = \"Homelab OAuth Broker\"\nbogus = 1",
+            ),
+            ("routes = [\"*\"]", "routes = [\"*\"]\nbogus = 1"),
+            (
+                "header = \"X-API-Key\"",
+                "header = \"X-API-Key\"\nbogus = 1",
+            ),
+            (
+                "client_id = \"google-client-id\"",
+                "client_id = \"google-client-id\"\nbogus = 1",
+            ),
+            (
+                "client_name = \"homelab-oauth-broker\"",
+                "client_name = \"homelab-oauth-broker\"\nbogus = 1",
+            ),
+            (
+                "upstream = \"https://mcp.notion.com/mcp\"",
+                "upstream = \"https://mcp.notion.com/mcp\"\nbogus = 1",
+            ),
+        ] {
+            let mutated = HOMELAB_SAMPLE_TOML.replace(needle, replacement);
+            assert!(
+                toml::from_str::<Spec<Parsed>>(&mutated).is_err(),
+                "expected unknown field rejection near {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_cross_field_validation_invariants() {
+        let mut s = sample();
+        s.server.pending_auth_ttl_secs = 3601;
+        assert!(s.validate(None).is_err());
+
+        let mut s = sample();
+        s.server.proxy_listen = s.server.ui_listen;
+        assert!(s.validate(None).is_err());
+
+        let mut s = sample();
+        s.ui.operator_token_file = None;
+        s.ui.allow_unauthenticated = true;
+        s.server.ui_listen = SocketAddr::from(([0, 0, 0, 0], 8092));
+        assert!(s.validate(None).is_err());
+
+        let mut s = sample();
+        let slack_id = CredentialId::from_str("slack-work").unwrap();
+        if let CredentialSpec::OAuthStatic {
+            client_secret_file, ..
+        } = s.credentials.get_mut(&slack_id).unwrap()
+        {
+            *client_secret_file = Some(SecretPath::new("secret.txt"));
+        }
+        assert!(s.validate(None).is_err());
+
+        let mut s = sample();
+        let notion_id = CredentialId::from_str("notion-work").unwrap();
+        if let CredentialSpec::OAuthDcr { common, .. } = s.credentials.get_mut(&notion_id).unwrap()
+        {
+            common.resource = None;
+            common.auth_url = Some(OutboundUrl::from_str("https://a.example.com/auth").unwrap());
+            common.token_url = Some(OutboundUrl::from_str("https://a.example.com/token").unwrap());
+        }
+        assert!(s.validate(None).is_err());
+
+        for reserved in ["scope", "resource", "state", "code_challenge"] {
+            let mut s = sample();
+            let gid = CredentialId::from_str("google-personal").unwrap();
+            if let CredentialSpec::OAuthStatic { common, .. } = s.credentials.get_mut(&gid).unwrap()
+            {
+                common.extra_auth_params.insert(reserved.into(), "x".into());
+            }
+            assert!(s.validate(None).is_err(), "should reject {reserved}");
+        }
+
+        for hdr in ["X-API-Key", "Authorization", "Cookie", "Connection"] {
+            let mut s = sample();
+            let p = RoutePrefix::from_str("/static").unwrap();
+            s.routes
+                .get_mut(&p)
+                .unwrap()
+                .extra_headers
+                .insert(hdr.into(), "x".into());
+            assert!(s.validate(None).is_err(), "should reject header {hdr}");
+        }
+
+        // OAuth endpoint mode ambiguity (0 modes or 2 modes) and static registration_url rejected.
+        let mut s = sample();
+        let gid = CredentialId::from_str("google-personal").unwrap();
+        if let CredentialSpec::OAuthStatic { common, .. } = s.credentials.get_mut(&gid).unwrap() {
+            common.resource = Some(OutboundUrl::from_str("https://api.example.com").unwrap());
+        }
+        assert!(s.validate(None).is_err());
+
+        let mut s = sample();
+        if let CredentialSpec::OAuthStatic { common, .. } = s.credentials.get_mut(&gid).unwrap() {
+            common.scopes.push("bad scope".into());
+        }
+        assert!(s.validate(None).is_err());
+
+        // Client route validation: empty, wildcard + prefix, and unknown prefix rejected.
+        assert!(toml::from_str::<Spec<Parsed>>(
+            &HOMELAB_SAMPLE_TOML.replace("routes = [\"*\"]", "routes = []")
+        )
+        .is_err());
+        assert!(toml::from_str::<Spec<Parsed>>(
+            &HOMELAB_SAMPLE_TOML.replace("routes = [\"*\"]", "routes = [\"*\", \"/static\"]")
+        )
+        .is_err());
+        let bad_client: Spec<Parsed> = toml::from_str(
+            &HOMELAB_SAMPLE_TOML.replace("routes = [\"*\"]", "routes = [\"/missing\"]"),
+        )
+        .unwrap();
+        assert!(bad_client.validate(None).is_err());
+    }
+
+    #[test]
+    fn key_file_inside_storage_dir_rejected_lexically_and_canonically() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        fs::create_dir(&vault_dir).unwrap();
+        let alias = tmp.path().join("alias");
+        symlink(&vault_dir, &alias).unwrap();
+
+        let mut s = sample();
+        s.storage.dir = vault_dir.clone();
+        s.storage.key_file = SecretPath::new(vault_dir.join("../vault/storage.key"));
+        assert!(s.validate(None).is_err());
+        s.storage.key_file = SecretPath::new(alias.join("storage.key"));
+        assert!(s.validate(None).is_err());
+    }
+
+    #[test]
+    fn binding_hash_includes_extra_auth_params() {
+        let mut s = sample();
+        let gid = CredentialId::from_str("google-personal").unwrap();
+        let h1 = s.credentials[&gid].binding_hash(&s.ui.public_base_url, &gid);
+        if let CredentialSpec::OAuthStatic { common, .. } = s.credentials.get_mut(&gid).unwrap() {
+            common
+                .extra_auth_params
+                .insert("hd".into(), "example.com".into());
+        }
+        let h2 = s.credentials[&gid].binding_hash(&s.ui.public_base_url, &gid);
+        assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn check_secret_files_and_load_validate_lengths_and_duplicates() {
+        let tmp = tempdir().unwrap();
+        let creds = tmp.path().join("creds");
+        fs::create_dir(&creds).unwrap();
+        fs::write(creds.join("storage.key"), "a".repeat(64)).unwrap();
+        fs::write(creds.join("operator.token"), "o".repeat(32)).unwrap();
+        fs::write(creds.join("claude.token"), "c".repeat(32)).unwrap();
+        fs::write(creds.join("admin.token"), "d".repeat(32)).unwrap();
+        fs::write(creds.join("static-api.token"), "api-secret-key").unwrap();
+        fs::write(creds.join("google.client_secret"), "google-secret").unwrap();
+
+        let mut s = sample();
+        s.storage.dir = tmp.path().join("vault");
+        s.validate(Some(&creds)).unwrap();
+        s.check_secret_files(Some(&creds)).unwrap();
+        assert!(!s.storage.dir.exists());
+
+        fs::write(creds.join("operator.token"), "too-short").unwrap();
+        assert!(s.check_secret_files(Some(&creds)).is_err());
+        fs::write(creds.join("operator.token"), "o".repeat(32)).unwrap();
+
+        fs::write(creds.join("admin.token"), "c".repeat(32)).unwrap();
+        assert!(s.check_secret_files(Some(&creds)).is_err());
+        fs::write(creds.join("admin.token"), "d".repeat(32)).unwrap();
+
+        let loaded = s.load(Some(&creds)).unwrap();
+        assert_eq!(loaded.clients.len(), 2);
+        assert_eq!(loaded.credentials.len(), 4);
     }
 }

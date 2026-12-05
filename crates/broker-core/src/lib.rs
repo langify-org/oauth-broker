@@ -2,62 +2,62 @@
 
 //! `broker-core` — Trusted Computing Base for `oauth-broker`.
 //!
-//! Secret types (`secret`), AEAD vault persistence (`sealed`), outbound
-//! credential injection (`outbound`), and the synchronous grant state machine
-//! (`machine`) are strictly crate-private and never exposed outside this crate.
+//! Built around 4 core definitions (`lease`, `Chain`, `Slot::step`, `Req<S>`) and 6 laws.
+//! Secret types (`secret`), AEAD persistence (`sealed`), the dependent token chain (`chain`),
+//! lifecycle machine (`lifecycle`), request pipeline (`pipeline`), OAuth protocol (`oauth`),
+//! outbound injector (`outbound`), and runtime internals (`runtime`) are all crate-private.
 //!
-//! # Compile-Time Secret Isolation Proofs
+//! # Compile-Time Isolation & Capability Proofs
 //!
-//! `broker_core::secret` cannot be imported outside `broker-core`:
+//! 1. `broker_core::secret` is crate-private and cannot be imported outside `broker-core`:
 //! ```compile_fail
-//! use broker_core::secret::AccessSecret;
+//! use broker_core::secret::Secret;
 //! ```
 //!
-//! `broker_core::sealed` cannot be imported outside `broker-core`:
+//! 2. `broker_core::sealed` is crate-private and cannot be imported outside `broker-core`:
 //! ```compile_fail
 //! use broker_core::sealed::SealedFile;
 //! ```
 //!
-//! `Operator` has no method returning secret tokens or `HeaderValue`:
+//! 3. `broker_core::Loaded` phase marker is crate-private and cannot be named externally:
 //! ```compile_fail
-//! fn leak_header(op: &broker_core::Operator) -> http::HeaderValue {
-//!     op.authorization_header()
-//! }
+//! use broker_core::Loaded;
 //! ```
 //!
-//! `broker_core::machine` cannot be imported outside `broker-core`:
+//! 4. `Operator::revoke` cannot be called without a minted `&SessionProof`:
 //! ```compile_fail
-//! use broker_core::machine::SlotState;
+//! async fn unauthenticated_revoke(op: &broker_core::Operator, id: &broker_core::CredentialId) {
+//!     let _ = op.revoke(id).await;
+//! }
 //! ```
 
-pub mod broker;
-pub mod inbound;
-pub mod policy;
-pub mod spec;
-pub mod time;
-pub mod url;
+mod chain;
+mod lifecycle;
+mod oauth;
+mod outbound;
+mod pipeline;
+mod refined;
+mod runtime;
+mod sealed;
+mod secret;
+mod spec;
+mod time;
 
-pub(crate) mod machine;
-pub(crate) mod oauth;
-pub(crate) mod outbound;
-pub(crate) mod sealed;
-pub(crate) mod secret;
-
-pub use broker::{
-    empty_body, full_body, open, parse_endpoints_fingerprint_hex, BeginOutcome,
-    CredentialStateKind, CredentialStatus, Dataplane, EndpointsSummary, LoginError, OpenError,
-    Operator, OperatorError, ProxyBody, StatusReport, UiPublicInfo,
+pub use crate::chain::EndpointsSummary;
+pub use crate::lifecycle::CredentialStateKind;
+pub use crate::pipeline::{empty_body, full_body, ProxyBody};
+pub use crate::refined::{
+    CleanPath, ClientName, CredentialId, IdentPred, OutboundUrl, OutboundUrlPred, PathError,
+    Predicate, PublicBaseUrl, PublicBaseUrlPred, RedirectUrl, RedirectUrlPred, Refined,
+    RefinedError, RoutePrefix, RoutePrefixPred, MAX_EXPIRY_SECS,
 };
-pub use inbound::{split_inbound, HopStrippedReq, InboundAuthSlot, InboundError, Reject401};
-pub use policy::{
-    decide, ClientKind, Decision, Freshness, PolicyCell, RefreshCap, RegState, Trigger,
+pub use crate::runtime::{
+    open, parse_endpoints_fingerprint_hex, BeginOutcome, CredentialStatus, Dataplane, FlowBinding,
+    LoginError, OpenError, Operator, OperatorError, SessionProof, ShutdownHandle, StatusReport,
+    UiPublicInfo,
 };
-pub use spec::{
-    validate_spec, ClientName, ClientRoutes, ClientSpec, ConfigError, CredentialId, CredentialSpec,
-    EndpointSource, InjectAs, OAuthClientSpec, RoutePrefix, RouteSpec, SecretPath, ServerSpec,
-    Spec, StorageSpec, UiAuthSpec, UiSpec, DEFAULT_CONNECT_TIMEOUT_SECS,
-    DEFAULT_MAX_CONCURRENT_PROXY_REQUESTS, DEFAULT_PENDING_AUTH_TTL_SECS,
-    DEFAULT_REFRESH_MARGIN_SECS, RESERVED_AUTH_PARAMS,
+pub use crate::spec::{
+    ClientRoutes, ClientSpec, ConfigError, CredentialSpec, EndpointMode, InjectAs, OAuthCommon,
+    Parsed, Phase, RouteSpec, SecretPath, ServerSpec, Spec, StaticCredential, StorageSpec, UiSpec,
 };
-pub use time::{format_unix_rfc3339, now_unix_secs};
-pub use url::{OutboundUrl, PublicBaseUrl, RedirectUrl, UrlError};
+pub use crate::time::format_unix_rfc3339;

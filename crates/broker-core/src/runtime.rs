@@ -1,0 +1,1066 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use http::header::{HeaderName, HeaderValue};
+use http::{Request, Response, StatusCode};
+use http_body::Body;
+use http_body_util::{BodyExt, Limited};
+use serde::Serialize;
+use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
+use zeroize::Zeroizing;
+
+use crate::chain::{
+    Chain, Displaced, EndpointsSummary, Issuer, PinnedEndpoints, VaultOpenError, VaultStore,
+};
+use crate::lifecycle::{
+    CredentialStateKind, Effect, Event, HandshakeResult, LeaseEffect, PendingEntry, PendingError,
+    PendingTable, RefreshHttpOutcome, RefreshJob, ReplayEffect, Slot, MAX_PENDING_GLOBAL,
+};
+use crate::oauth::{self, OAuthError};
+use crate::outbound::{OutboundClient, OutboundError, UpstreamAuthRef};
+use crate::pipeline::{
+    finalize_upstream_response, Armed, ClientAcl, Post, ProxyBody, Req, RouteEntry,
+};
+use crate::refined::{CleanPath, CredentialId, PublicBaseUrl, RoutePrefix};
+use crate::secret::{
+    hex_decode_32, hmac_sha256, random_bytes, random_urlsafe, Access, AuthGate, AuthGateError,
+    Client, ExposeWitness, KeyedVerifier, Secret, SecretError, Static,
+};
+use crate::spec::{
+    ConfigError, CredentialSpec, EndpointMode, InjectAs, Loaded, LoadedSecret, OAuthCommon, Parsed,
+    Spec,
+};
+use crate::time::{format_unix_rfc3339, unix_now};
+
+const REPLAY_MAX_BYTES: u64 = 65_536;
+const WATCH_TIMEOUT: Duration = Duration::from_secs(35);
+
+pub fn parse_endpoints_fingerprint_hex(hex: &str) -> Option<[u8; 32]> {
+    hex_decode_32(hex).ok()
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("unsupported vault format version {found} (expected {expected})")]
+    UnsupportedVaultVersion { found: u32, expected: u32 },
+    #[error("vault open failed: {0}")]
+    Vault(String),
+    #[error("outbound HTTP client failed: {0}")]
+    Outbound(String),
+    #[error("secret initialization failed: {0}")]
+    Secret(String),
+}
+impl From<VaultOpenError> for OpenError {
+    fn from(e: VaultOpenError) -> Self {
+        match e {
+            VaultOpenError::UnsupportedVersion { found, expected } => {
+                Self::UnsupportedVaultVersion { found, expected }
+            }
+            VaultOpenError::Sealed(s) => Self::Vault(s.to_string()),
+            VaultOpenError::Rng(r) => Self::Secret(r.to_string()),
+        }
+    }
+}
+impl From<OutboundError> for OpenError {
+    fn from(e: OutboundError) -> Self {
+        Self::Outbound(e.to_string())
+    }
+}
+impl From<SecretError> for OpenError {
+    fn from(e: SecretError) -> Self {
+        Self::Secret(e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LoginError {
+    #[error("UI is in unauthenticated mode")]
+    UnauthenticatedMode,
+    #[error("invalid operator token")]
+    InvalidToken,
+    #[error("too many failed authentication attempts")]
+    RateLimited,
+}
+impl From<AuthGateError> for LoginError {
+    fn from(e: AuthGateError) -> Self {
+        match e {
+            AuthGateError::InvalidToken => Self::InvalidToken,
+            AuthGateError::RateLimited => Self::RateLimited,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OperatorError {
+    #[error("unknown credential `{0}`")]
+    UnknownCredential(CredentialId),
+    #[error("credential `{0}` is static")]
+    NotOAuthCredential(CredentialId),
+    #[error("DCR requires a registration_endpoint")]
+    MissingRegistrationEndpoint,
+    #[error("OAuth error: {0}")]
+    OAuth(String),
+    #[error("pending authorization error: {0}")]
+    Pending(&'static str),
+    #[error("authorization flow superseded")]
+    StaleFlow,
+    #[error("vault error: {0}")]
+    Vault(String),
+    #[error("entropy error: {0}")]
+    Entropy(String),
+}
+impl From<OAuthError> for OperatorError {
+    fn from(e: OAuthError) -> Self {
+        Self::OAuth(e.to_string())
+    }
+}
+impl From<PendingError> for OperatorError {
+    fn from(e: PendingError) -> Self {
+        match e {
+            PendingError::UnknownState => Self::Pending("unknown state"),
+            PendingError::FlowCookieMismatch => Self::Pending("flow cookie mismatch"),
+            PendingError::Expired => Self::Pending("authorization state expired"),
+            PendingError::StaleEpoch => Self::StaleFlow,
+            PendingError::TooManyPending => Self::Pending("too many pending flows"),
+        }
+    }
+}
+
+/// Unforgeable proof of authenticated operator access (private constructor, `!Clone`).
+#[derive(Debug)]
+pub struct SessionProof(());
+
+/// Opaque flow-cookie binding token (never exposes raw HMAC bytes publicly).
+#[derive(Clone)]
+pub struct FlowBinding([u8; 32]);
+impl fmt::Debug for FlowBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FlowBinding([redacted])")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiPublicInfo {
+    pub title: String,
+    pub public_base_url: PublicBaseUrl,
+    pub is_https: bool,
+    pub is_unauthenticated: bool,
+    pub flow_cookie_name: &'static str,
+    pub session_cookie_name: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CredentialStatus {
+    pub id: CredentialId,
+    pub kind: &'static str,
+    pub routes: Vec<RoutePrefix>,
+    pub state: CredentialStateKind,
+    pub expires_at: Option<String>,
+    pub has_refresh_token: bool,
+    pub has_dcr_registration: bool,
+    pub pinned_endpoints: Option<EndpointsSummary>,
+    pub last_error: Option<String>,
+    pub backoff_active: bool,
+    pub manual_paste: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatusReport {
+    pub credentials: Vec<CredentialStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeginOutcome {
+    Confirm {
+        endpoints: EndpointsSummary,
+        changed: bool,
+        fingerprint_hex: String,
+    },
+    Redirect {
+        authorize_url: String,
+        manual_paste_redirect_uri: Option<String>,
+    },
+}
+
+// =============================================================================
+// Shared Slot, Unified Effect Interpreter & Detached Refresh Tracker
+// =============================================================================
+
+struct StaticCred {
+    secret: Secret<Static>,
+    inject: InjectAs,
+}
+enum ClientKind {
+    Static(String, Option<Secret<Client>>),
+    Dcr(String),
+}
+
+struct SlotHandle {
+    id: CredentialId,
+    slot: Mutex<Slot>,
+    watch_tx: watch::Sender<u64>,
+    kind: &'static str,
+    common: OAuthCommon,
+    client: ClientKind,
+    redir: String,
+    manual_paste: bool,
+    routes: Vec<RoutePrefix>,
+}
+impl SlotHandle {
+    fn lock(&self) -> MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn step(&self, ev: Event) -> Vec<Effect> {
+        self.lock().step(Instant::now(), unix_now(), ev)
+    }
+    fn notify(&self) {
+        self.watch_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+    fn static_cid(&self) -> Option<&str> {
+        if let ClientKind::Static(id, _) = &self.client {
+            Some(id)
+        } else {
+            None
+        }
+    }
+    fn secret(&self) -> Option<&Secret<Client>> {
+        if let ClientKind::Static(_, s) = &self.client {
+            s.as_ref()
+        } else {
+            None
+        }
+    }
+    fn cid<'a>(&'a self, iss: &'a Issuer) -> Option<&'a str> {
+        iss.registration
+            .as_ref()
+            .map(|r| r.client_id.as_str())
+            .or_else(|| self.static_cid())
+    }
+}
+
+struct RefreshTracker {
+    in_flight: AtomicUsize,
+    drained: Notify,
+}
+
+/// Unified RAII guard: tracks active refresh count AND fires `Event::Watchdog` on panic/abort (M1).
+struct RefreshGuard {
+    slot: Arc<SlotHandle>,
+    tracker: Arc<RefreshTracker>,
+    epoch: u64,
+    disarmed: bool,
+}
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            for eff in self.slot.step(Event::Watchdog(self.epoch)) {
+                if matches!(eff, Effect::WakeWaiters) {
+                    self.slot.notify();
+                }
+            }
+        }
+        if self.tracker.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.drained.notify_waiters();
+        }
+    }
+}
+
+struct RefreshSink {
+    vault: VaultStore,
+    outbound: OutboundClient,
+    tracker: Arc<RefreshTracker>,
+}
+impl RefreshSink {
+    fn spawn(&self, slot: Arc<SlotHandle>, job: RefreshJob) {
+        let (vault, out, tracker) = (
+            self.vault.clone(),
+            self.outbound.clone(),
+            Arc::clone(&self.tracker),
+        );
+        tokio::spawn(async move {
+            tracker.in_flight.fetch_add(1, Ordering::AcqRel);
+            let mut guard = RefreshGuard {
+                slot: Arc::clone(&slot),
+                tracker,
+                epoch: job.flight_epoch,
+                disarmed: false,
+            };
+            let outcome = match slot.cid(&job.issuer).map(str::to_owned) {
+                Some(cid) => {
+                    let t = job
+                        .deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(10));
+                    let res = slot.common.resource.as_ref();
+                    oauth::refresh_token(
+                        &out,
+                        &job.issuer.endpoints,
+                        &cid,
+                        slot.secret(),
+                        job.refresh,
+                        res,
+                        t,
+                    )
+                    .await
+                }
+                None => RefreshHttpOutcome::Transient("missing client_id".into(), job.refresh),
+            };
+            guard.disarmed = true;
+            let ev = Event::RefreshHttpDone {
+                flight_epoch: job.flight_epoch,
+                issuer: job.issuer,
+                outcome,
+            };
+            let _ = interpret_effects(&slot, &vault, &out, slot.step(ev), true).await;
+        });
+    }
+}
+
+async fn interpret_effects(
+    slot: &Arc<SlotHandle>,
+    vault: &VaultStore,
+    out: &OutboundClient,
+    effects: Vec<Effect>,
+    feed_persisted: bool,
+) -> (Option<HandshakeResult>, Option<String>) {
+    let (mut revokes, mut persists, mut hs, mut verr) =
+        (Displaced::default(), Vec::new(), None, None);
+    for eff in effects {
+        match eff {
+            Effect::Persist(txn, rec) => persists.push((txn, *rec)),
+            Effect::RevokeRemote(d) => revokes.0.extend(d.0),
+            Effect::HandshakeReply(_, r) => hs = Some(r),
+            Effect::WakeWaiters => slot.notify(),
+            _ => {}
+        }
+    }
+    for (txn, rec) in persists {
+        let res = vault.save_record(slot.id.clone(), txn, rec).await;
+        if let Err(ref e) = res {
+            verr = Some(e.to_string());
+        }
+        if feed_persisted {
+            let ok = matches!(res, Ok(true));
+            for f in slot.step(Event::Persisted { txn, ok }) {
+                match f {
+                    Effect::RevokeRemote(d) => revokes.0.extend(d.0),
+                    Effect::WakeWaiters => slot.notify(),
+                    Effect::HandshakeReply(Some(t), r) if t == txn => hs = Some(r),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !revokes.0.is_empty() {
+        oauth::revoke_displaced(out, revokes, slot.static_cid(), slot.secret()).await;
+    }
+    (hs, verr)
+}
+
+// =============================================================================
+// Public Disjoint Handles: `ShutdownHandle`, `Dataplane`, `Operator`
+// =============================================================================
+
+#[derive(Clone)]
+pub struct ShutdownHandle(Arc<RefreshTracker>);
+impl ShutdownHandle {
+    pub async fn drain(&self, timeout: Duration) {
+        let dl = tokio::time::Instant::now() + timeout;
+        while self.0.in_flight.load(Ordering::Acquire) > 0 {
+            let n = self.0.drained.notified();
+            if self.0.in_flight.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(dl, n).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Proxy forwarder handle (zero `AuthGate`, zero `PendingTable`, zero discovery/UI state).
+#[derive(Clone)]
+pub struct Dataplane(Arc<DataplaneInner>);
+
+struct DataplaneInner {
+    routes: Vec<RouteEntry>,
+    verifier: KeyedVerifier,
+    acl: ClientAcl,
+    static_creds: BTreeMap<CredentialId, StaticCred>,
+    slots: BTreeMap<CredentialId, Arc<SlotHandle>>,
+    outbound: OutboundClient,
+    concurrency: Arc<Semaphore>,
+    margin: u64,
+    refresher: Arc<RefreshSink>,
+}
+
+impl Dataplane {
+    pub fn set_refresh_timeout(&self, timeout: Duration) {
+        let d = timeout.max(Duration::from_millis(50));
+        for s in self.0.slots.values() {
+            s.lock().set_watchdog_timeout(d);
+        }
+    }
+    pub async fn handle(&self, req: Request<ProxyBody>) -> Response<ProxyBody> {
+        let Ok(permit) = Arc::clone(&self.0.concurrency).try_acquire_owned() else {
+            return Post::Busy.into_response();
+        };
+        let auth = Req::from_http(req).authenticate(&self.0.verifier);
+        let routed = match auth.and_then(|a| a.route(&self.0.routes, &self.0.acl)) {
+            Ok(r) => r,
+            Err(pre) => return pre.into_response(),
+        };
+        let armed = match routed.arm() {
+            Ok(a) => a,
+            Err(post) => return post.into_response(),
+        };
+        self.forward_armed(armed, permit)
+            .await
+            .unwrap_or_else(Post::into_response)
+    }
+    async fn send(
+        &self,
+        req: Armed<'_, reqwest::Body>,
+        auth: UpstreamAuthRef<'_>,
+    ) -> Result<reqwest::Response, Post> {
+        let ob = &self.0.outbound;
+        ob.send_proxy_request(req, auth)
+            .await
+            .map_err(|_| Post::UpstreamFailed)
+    }
+    fn step_dp(&self, slot: &Arc<SlotHandle>, ev: Event) -> Vec<Effect> {
+        let mut rest = Vec::new();
+        for eff in slot.step(ev) {
+            match eff {
+                Effect::SpawnRefresh(job) => self.0.refresher.spawn(Arc::clone(slot), job),
+                Effect::WakeWaiters => slot.notify(),
+                other => rest.push(other),
+            }
+        }
+        rest
+    }
+    /// Post-auth forwarder: return type `Result<_, Post>` makes HTTP `401` unrepresentable.
+    async fn forward_armed(
+        &self,
+        armed: Armed<'_, ProxyBody>,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<Response<ProxyBody>, Post> {
+        if let Some(sc) = self.0.static_creds.get(&armed.route.credential) {
+            let req = armed.map_body(|b| reqwest::Body::wrap_stream(b.into_data_stream()));
+            let auth = UpstreamAuthRef::Static {
+                secret: &sc.secret,
+                inject: &sc.inject,
+            };
+            return Ok(finalize_upstream_response(
+                self.send(req, auth).await?,
+                permit,
+            ));
+        }
+        let slot = self
+            .0
+            .slots
+            .get(&armed.route.credential)
+            .ok_or(Post::UpstreamFailed)?;
+        if armed
+            .body
+            .size_hint()
+            .exact()
+            .is_none_or(|n| n > REPLAY_MAX_BYTES)
+        {
+            let (acc, gen) = self.lease_oauth(slot).await?;
+            let req = armed.map_body(|b| reqwest::Body::wrap_stream(b.into_data_stream()));
+            let resp = self.send(req, UpstreamAuthRef::Bearer(&acc)).await?;
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                return Err(match self.dispatch_401(slot, gen) {
+                    ReplayEffect::RetryNow(_) | ReplayEffect::WaitFlight => Post::Refreshing,
+                    ReplayEffect::Fail(p) => p,
+                });
+            }
+            return Ok(finalize_upstream_response(resp, permit));
+        }
+        let tmpl = armed.with_body(());
+        let lim = Limited::new(armed.body, REPLAY_MAX_BYTES as usize);
+        let bytes = lim
+            .collect()
+            .await
+            .map_err(|_| Post::UpstreamFailed)?
+            .to_bytes();
+        let (acc, gen) = self.lease_oauth(slot).await?;
+        let r1 = self
+            .send(
+                tmpl.with_body(reqwest::Body::from(bytes.clone())),
+                UpstreamAuthRef::Bearer(&acc),
+            )
+            .await?;
+        if r1.status() != StatusCode::UNAUTHORIZED {
+            return Ok(finalize_upstream_response(r1, permit));
+        }
+        let acc2 = self.resolve_401(slot, gen).await?;
+        let r2 = self
+            .send(
+                tmpl.with_body(reqwest::Body::from(bytes)),
+                UpstreamAuthRef::Bearer(&acc2),
+            )
+            .await?;
+        Ok(finalize_upstream_response(r2, permit))
+    }
+    async fn lease_oauth(
+        &self,
+        slot: &Arc<SlotHandle>,
+    ) -> Result<(Arc<Secret<Access>>, u64), Post> {
+        let mut rx = slot.watch_tx.subscribe();
+        let dl = tokio::time::Instant::now() + WATCH_TIMEOUT;
+        loop {
+            let reply = self
+                .step_dp(slot, Event::Lease(self.0.margin))
+                .into_iter()
+                .find_map(|e| {
+                    if let Effect::LeaseReply(r) = e {
+                        Some(r)
+                    } else {
+                        None
+                    }
+                });
+            match reply {
+                Some(LeaseEffect::Serve(a, g)) => return Ok((a, g)),
+                Some(LeaseEffect::Fail(p)) => return Err(p),
+                Some(LeaseEffect::WaitFlight) => {
+                    let _ = tokio::time::timeout_at(dl, rx.changed())
+                        .await
+                        .map_err(|_| Post::Backoff)?;
+                }
+                None => return Err(Post::NeedsLogin),
+            }
+        }
+    }
+    fn dispatch_401(&self, slot: &Arc<SlotHandle>, held_gen: u64) -> ReplayEffect {
+        let ev = Event::Upstream401 {
+            held_gen,
+            margin: self.0.margin,
+        };
+        self.step_dp(slot, ev)
+            .into_iter()
+            .find_map(|e| {
+                if let Effect::ReplayReply(r) = e {
+                    Some(r)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(ReplayEffect::Fail(Post::UpstreamUnauthorized))
+    }
+    async fn resolve_401(
+        &self,
+        slot: &Arc<SlotHandle>,
+        held_gen: u64,
+    ) -> Result<Arc<Secret<Access>>, Post> {
+        let mut rx = slot.watch_tx.subscribe();
+        match self.dispatch_401(slot, held_gen) {
+            ReplayEffect::RetryNow(a) => Ok(a),
+            ReplayEffect::Fail(p) => Err(p),
+            ReplayEffect::WaitFlight => {
+                let _ = tokio::time::timeout(WATCH_TIMEOUT, rx.changed())
+                    .await
+                    .map_err(|_| Post::UpstreamUnauthorized)?;
+                let (a, g) = self.lease_oauth(slot).await?;
+                if g != held_gen {
+                    Ok(a)
+                } else {
+                    Err(Post::UpstreamUnauthorized)
+                }
+            }
+        }
+    }
+}
+
+/// Contravariant control-plane handle (ZERO secret/header returns, ZERO dataplane verifier).
+#[derive(Clone)]
+pub struct Operator(Arc<OperatorInner>);
+
+struct OperatorInner {
+    ui_info: UiPublicInfo,
+    auth_gate: AuthGate,
+    flow_key: Zeroizing<[u8; 32]>,
+    pending: Mutex<BTreeMap<CredentialId, PendingTable>>,
+    static_routes: BTreeMap<CredentialId, Vec<RoutePrefix>>,
+    slots: BTreeMap<CredentialId, Arc<SlotHandle>>,
+    vault: VaultStore,
+    outbound: OutboundClient,
+    margin: u64,
+    pending_ttl: u64,
+}
+
+impl Operator {
+    pub fn ui_config(&self) -> &UiPublicInfo {
+        &self.0.ui_info
+    }
+    pub fn login(&self, token: &str) -> Result<(String, SessionProof), LoginError> {
+        if self.0.auth_gate.is_unauthenticated() {
+            return Err(LoginError::UnauthenticatedMode);
+        }
+        self.0.auth_gate.verify_operator(token, Instant::now())?;
+        Ok((self.0.auth_gate.mint_session(unix_now()), SessionProof(())))
+    }
+    pub fn check_session(&self, cookie: &str) -> Option<SessionProof> {
+        self.0
+            .auth_gate
+            .verify_session(cookie, unix_now())
+            .then_some(SessionProof(()))
+    }
+    pub fn check_operator_bearer(&self, bearer: &str) -> Result<SessionProof, LoginError> {
+        self.0.auth_gate.verify_operator(bearer, Instant::now())?;
+        Ok(SessionProof(()))
+    }
+    pub fn unauthenticated_proof(&self) -> Option<SessionProof> {
+        self.0
+            .auth_gate
+            .is_unauthenticated()
+            .then_some(SessionProof(()))
+    }
+    pub fn mint_flow_cookie(&self) -> Result<(String, FlowBinding), OperatorError> {
+        let raw = random_urlsafe(32).map_err(|e| OperatorError::Entropy(e.to_string()))?;
+        let binding = self.parse_flow_cookie(&raw);
+        Ok((raw, binding))
+    }
+    pub fn parse_flow_cookie(&self, raw: &str) -> FlowBinding {
+        FlowBinding(hmac_sha256(&*self.0.flow_key, raw.as_bytes()))
+    }
+    pub async fn logout(&self, _: &SessionProof) -> Result<(), OperatorError> {
+        let ep = self.0.auth_gate.bump_session_epoch();
+        self.0
+            .vault
+            .save_session_epoch(ep)
+            .await
+            .map_err(|e| OperatorError::Vault(e.to_string()))
+    }
+    pub fn status(&self, _: &SessionProof) -> StatusReport {
+        let now = Instant::now();
+        let mut creds = Vec::with_capacity(self.0.static_routes.len() + self.0.slots.len());
+        for (id, routes) in &self.0.static_routes {
+            creds.push(CredentialStatus {
+                id: id.clone(),
+                kind: "static",
+                routes: routes.clone(),
+                state: CredentialStateKind::Static,
+                expires_at: None,
+                has_refresh_token: false,
+                has_dcr_registration: false,
+                pinned_endpoints: None,
+                last_error: None,
+                backoff_active: false,
+                manual_paste: false,
+            });
+        }
+        for (id, h) in &self.0.slots {
+            let mut s = h.lock();
+            let woke = s.check_watchdog(now);
+            let st = CredentialStatus {
+                id: id.clone(),
+                kind: h.kind,
+                routes: h.routes.clone(),
+                state: s.state_kind(now, self.0.margin),
+                expires_at: s
+                    .chain()
+                    .grant()
+                    .and_then(|g| g.expires_at)
+                    .map(format_unix_rfc3339),
+                has_refresh_token: s.has_refresh_capability(),
+                has_dcr_registration: s.chain().registration().is_some(),
+                pinned_endpoints: s.chain().endpoints().map(PinnedEndpoints::summary),
+                last_error: s.last_error().map(str::to_owned),
+                backoff_active: s.backoff_active(now),
+                manual_paste: h.manual_paste,
+            };
+            drop(s);
+            if woke {
+                h.notify();
+            }
+            creds.push(st);
+        }
+        creds.sort_by(|a, b| a.id.cmp(&b.id));
+        StatusReport { credentials: creds }
+    }
+    fn oauth_slot(&self, id: &CredentialId) -> Result<&Arc<SlotHandle>, OperatorError> {
+        self.0.slots.get(id).ok_or_else(|| {
+            if self.0.static_routes.contains_key(id) {
+                OperatorError::NotOAuthCredential(id.clone())
+            } else {
+                OperatorError::UnknownCredential(id.clone())
+            }
+        })
+    }
+    pub async fn begin(
+        &self,
+        _: &SessionProof,
+        id: &CredentialId,
+        flow: &FlowBinding,
+        confirmed_fp: Option<[u8; 32]>,
+    ) -> Result<BeginOutcome, OperatorError> {
+        let slot = Arc::clone(self.oauth_slot(id)?);
+        let (cur_ep, cur_reg, has_grant, birth_epoch) = {
+            let s = slot.lock();
+            (
+                s.chain().endpoints().cloned(),
+                s.chain().registration().cloned(),
+                s.chain().grant().is_some(),
+                s.epoch(),
+            )
+        };
+        let is_disc = !matches!(
+            slot.common.endpoint_mode(),
+            Some(EndpointMode::Explicit { .. })
+        );
+        let ep = oauth::discover(&self.0.outbound, &slot.common).await?;
+        let fp = ep.fingerprint();
+        let same = cur_ep.as_ref().is_some_and(|e| e.fingerprint() == fp);
+        if is_disc && !same && confirmed_fp != Some(fp) {
+            return Ok(BeginOutcome::Confirm {
+                endpoints: ep.summary(),
+                changed: cur_ep.is_some(),
+                fingerprint_hex: ep.fingerprint_hex(),
+            });
+        }
+        let reg = match &slot.client {
+            ClientKind::Static(..) => None,
+            ClientKind::Dcr(name) => Some(
+                match cur_reg.filter(|r| same && r.redirect_uri == slot.redir) {
+                    Some(r) => r,
+                    None => {
+                        let url = ep
+                            .registration_endpoint
+                            .as_ref()
+                            .ok_or(OperatorError::MissingRegistrationEndpoint)?;
+                        oauth::register_client(
+                            &self.0.outbound,
+                            url,
+                            name,
+                            &slot.redir,
+                            &slot.common.scopes,
+                        )
+                        .await?
+                    }
+                },
+            ),
+        };
+        let issuer = Arc::new(Issuer {
+            endpoints: ep,
+            registration: reg,
+        });
+        // Persist initial Stage 1/2 ONLY when no live grant exists (Chain refuses Granted — H3).
+        if !has_grant {
+            let effs = slot.step(Event::InstallInitialStage12(Arc::clone(&issuer)));
+            if let (_, Some(e)) =
+                interpret_effects(&slot, &self.0.vault, &self.0.outbound, effs, false).await
+            {
+                return Err(OperatorError::Vault(e));
+            }
+        }
+        let cid = slot
+            .cid(&issuer)
+            .ok_or(OperatorError::MissingRegistrationEndpoint)?
+            .to_owned();
+        let state = random_urlsafe(32).map_err(|e| OperatorError::Entropy(e.to_string()))?;
+        let (pkce_verifier, ch) = oauth::generate_pkce()?;
+        let c = &slot.common;
+        let authorize_url = oauth::build_authorize_url(
+            &issuer.endpoints,
+            &cid,
+            &slot.redir,
+            &state,
+            &ch,
+            &c.scopes,
+            c.resource.as_ref(),
+            &c.extra_auth_params,
+        );
+        let now = Instant::now();
+        {
+            let mut map = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.values_mut().for_each(|t| t.prune(now));
+            if map.values().map(PendingTable::len).sum::<usize>() >= MAX_PENDING_GLOBAL {
+                return Err(PendingError::TooManyPending.into());
+            }
+            let entry = PendingEntry {
+                state,
+                pkce_verifier,
+                flow_hash: flow.0,
+                issuer,
+                redirect_uri: slot.redir.clone(),
+                birth_epoch,
+                expires_mono: now + Duration::from_secs(self.0.pending_ttl),
+            };
+            map.entry(id.clone()).or_default().insert(entry, now);
+        }
+        Ok(BeginOutcome::Redirect {
+            authorize_url,
+            manual_paste_redirect_uri: slot.manual_paste.then(|| slot.redir.clone()),
+        })
+    }
+    pub async fn complete(
+        &self,
+        _: &SessionProof,
+        id: &CredentialId,
+        flow: &FlowBinding,
+        code: &str,
+        state: &str,
+        iss: Option<&str>,
+    ) -> Result<(), OperatorError> {
+        let slot = Arc::clone(self.oauth_slot(id)?);
+        let cur_epoch = slot.lock().epoch();
+        let entry = {
+            let mut map = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(id.clone()).or_default().take_matching(
+                state,
+                &flow.0,
+                cur_epoch,
+                Instant::now(),
+            )?
+        };
+        oauth::verify_callback_iss(&entry.issuer.endpoints, iss)?;
+        let cid = slot
+            .cid(&entry.issuer)
+            .ok_or(OperatorError::MissingRegistrationEndpoint)?
+            .to_owned();
+        let res = slot.common.resource.as_ref();
+        let tokens = oauth::exchange_code(
+            &self.0.outbound,
+            &entry.issuer.endpoints,
+            &cid,
+            slot.secret(),
+            code,
+            &entry.redirect_uri,
+            entry.pkce_verifier,
+            res,
+        )
+        .await?;
+        let ev = Event::HandshakeCommit {
+            start_epoch: entry.birth_epoch,
+            issuer: entry.issuer,
+            tokens,
+        };
+        match interpret_effects(&slot, &self.0.vault, &self.0.outbound, slot.step(ev), true).await {
+            (Some(HandshakeResult::Committed), _) => Ok(()),
+            (Some(HandshakeResult::StaleFlow), _) => Err(OperatorError::StaleFlow),
+            (_, Some(e)) => Err(OperatorError::Vault(e)),
+            _ => Err(OperatorError::Vault("vault commit failed".into())),
+        }
+    }
+    pub async fn complete_from_url(
+        &self,
+        proof: &SessionProof,
+        id: &CredentialId,
+        flow: &FlowBinding,
+        pasted: &str,
+    ) -> Result<(), OperatorError> {
+        let cb = oauth::parse_pasted_callback(pasted)?;
+        self.complete(proof, id, flow, &cb.code, &cb.state, cb.iss.as_deref())
+            .await
+    }
+    pub async fn revoke(&self, _: &SessionProof, id: &CredentialId) -> Result<(), OperatorError> {
+        let slot = Arc::clone(self.oauth_slot(id)?);
+        let effs = slot.step(Event::Revoke);
+        match interpret_effects(&slot, &self.0.vault, &self.0.outbound, effs, false).await {
+            (_, Some(e)) => Err(OperatorError::Vault(e)),
+            _ => Ok(()),
+        }
+    }
+}
+
+// =============================================================================
+// Top-Level Runtime Construction: `open()`
+// =============================================================================
+
+type CredRoutes = BTreeMap<CredentialId, Vec<RoutePrefix>>;
+
+fn build_routes(loaded: &Spec<Loaded>) -> Result<(Vec<RouteEntry>, CredRoutes), ConfigError> {
+    let (mut by_cred, mut routes) = (CredRoutes::new(), Vec::with_capacity(loaded.routes.len()));
+    let bad = |e: &dyn fmt::Display| ConfigError::Invalid(e.to_string());
+    for (prefix, r) in &loaded.routes {
+        by_cred
+            .entry(r.credential.clone())
+            .or_default()
+            .push(prefix.clone());
+        let inject_header = loaded.credentials[&r.credential].inject_as().header;
+        let upstream_base_path =
+            CleanPath::parse(r.upstream.as_url().path()).map_err(|e| bad(&e))?;
+        let extra_headers = r
+            .extra_headers
+            .iter()
+            .map(|(k, v)| {
+                let n = HeaderName::from_bytes(k.as_bytes()).map_err(|e| bad(&e))?;
+                let val = HeaderValue::from_str(v).map_err(|e| bad(&e))?;
+                Ok((n, val))
+            })
+            .collect::<Result<Vec<_>, ConfigError>>()?;
+        routes.push(RouteEntry {
+            prefix: prefix.clone(),
+            credential: r.credential.clone(),
+            upstream: r.upstream.clone(),
+            upstream_base_path,
+            inject_header,
+            extra_headers,
+        });
+    }
+    routes.sort_by(|a, b| {
+        b.prefix
+            .as_clean_path()
+            .len()
+            .cmp(&a.prefix.as_clean_path().len())
+            .then_with(|| b.prefix.cmp(&a.prefix))
+    });
+    Ok((routes, by_cred))
+}
+
+pub fn open(
+    spec: Spec<Parsed>,
+    creds_dir: Option<&Path>,
+) -> Result<(Dataplane, Operator, ShutdownHandle), OpenError> {
+    let loaded = spec.load(creds_dir)?;
+    let outbound = OutboundClient::new(Duration::from_secs(loaded.server.connect_timeout_secs))?;
+    let (routes, mut by_cred) = build_routes(&loaded)?;
+    let base = &loaded.ui.public_base_url;
+    let bindings: BTreeMap<_, _> = loaded
+        .credentials
+        .iter()
+        .filter(|(_, c)| !matches!(c, CredentialSpec::Static(_)))
+        .map(|(id, c)| (id.clone(), c.binding_hash(base, id)))
+        .collect();
+    let LoadedSecret::VaultKey(vkey) = loaded.storage.key_file else {
+        return Err(OpenError::Secret("missing vault key".into()));
+    };
+    let (vault, skey, sepoch, mut chains) = VaultStore::open(
+        loaded.storage.dir,
+        &vkey,
+        &bindings,
+        Instant::now(),
+        unix_now(),
+    )?;
+    let op_v = match loaded.ui.operator_token_file {
+        Some(LoadedSecret::Operator(s)) => Some(KeyedVerifier::single(
+            s.expose(ExposeWitness::for_wire()).as_bytes(),
+        )?),
+        None => None,
+        _ => return Err(OpenError::Secret("invalid operator secret".into())),
+    };
+    let auth_gate = AuthGate::new(op_v, skey, sepoch);
+    let (mut pairs, mut acl) = (Vec::new(), BTreeMap::new());
+    for (name, c) in loaded.clients {
+        let LoadedSecret::InboundClient(s) = c.token_file else {
+            return Err(OpenError::Secret("invalid client secret".into()));
+        };
+        let raw = Zeroizing::new(s.expose(ExposeWitness::for_wire()).to_owned());
+        pairs.push((name.as_str().to_owned(), raw));
+        acl.insert(name.as_str().to_owned(), c.routes);
+    }
+    let verifier = KeyedVerifier::new(pairs.iter().map(|(n, s)| (n.clone(), s.as_bytes())))?;
+    let (mut static_creds, mut static_routes, mut slots) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    for (id, cred) in loaded.credentials {
+        let rlist = by_cred.remove(&id).unwrap_or_default();
+        let (kind, common, client) = match cred {
+            CredentialSpec::Static(st) => {
+                let inject = st.inject_as();
+                let LoadedSecret::StaticToken(secret) = st.token_file else {
+                    return Err(OpenError::Secret("invalid static secret".into()));
+                };
+                static_creds.insert(id.clone(), StaticCred { secret, inject });
+                static_routes.insert(id, rlist);
+                continue;
+            }
+            CredentialSpec::OAuthStatic {
+                common,
+                client_id,
+                client_secret_file,
+            } => {
+                let secret = match client_secret_file {
+                    Some(LoadedSecret::OAuthClientSecret(s)) => Some(s),
+                    None => None,
+                    _ => return Err(OpenError::Secret("invalid oauth secret".into())),
+                };
+                (
+                    "oauth_static",
+                    common,
+                    ClientKind::Static(client_id, secret),
+                )
+            }
+            CredentialSpec::OAuthDcr {
+                common,
+                client_name,
+            } => ("oauth_dcr", common, ClientKind::Dcr(client_name)),
+        };
+        let chain = chains.remove(&id).unwrap_or(Chain::Unpinned);
+        let redir = common.effective_redirect_uri(base, &id).as_str().to_owned();
+        let manual_paste = common.is_manual_paste();
+        let (watch_tx, _) = watch::channel(0u64);
+        let handle = SlotHandle {
+            slot: Mutex::new(Slot::new(bindings[&id], chain)),
+            watch_tx,
+            id: id.clone(),
+            kind,
+            common,
+            client,
+            redir,
+            manual_paste,
+            routes: rlist,
+        };
+        slots.insert(id, Arc::new(handle));
+    }
+    let is_https = loaded.ui.public_base_url.is_https();
+    let ui_info = UiPublicInfo {
+        title: loaded.ui.title,
+        public_base_url: loaded.ui.public_base_url,
+        is_https,
+        is_unauthenticated: loaded.ui.allow_unauthenticated,
+        flow_cookie_name: if is_https {
+            "__Host-broker_flow"
+        } else {
+            "broker_flow"
+        },
+        session_cookie_name: if is_https {
+            "__Host-broker_session"
+        } else {
+            "broker_session"
+        },
+    };
+    let tracker = Arc::new(RefreshTracker {
+        in_flight: AtomicUsize::new(0),
+        drained: Notify::new(),
+    });
+    let refresher = Arc::new(RefreshSink {
+        vault: vault.clone(),
+        outbound: outbound.clone(),
+        tracker: Arc::clone(&tracker),
+    });
+    let sem = Arc::new(Semaphore::new(
+        loaded.server.max_concurrent_proxy_requests.max(1),
+    ));
+    let dp = Dataplane(Arc::new(DataplaneInner {
+        routes,
+        verifier,
+        acl: ClientAcl::new(acl),
+        static_creds,
+        slots: slots.clone(),
+        outbound: outbound.clone(),
+        concurrency: sem,
+        margin: loaded.server.refresh_margin_secs,
+        refresher,
+    }));
+    let op = Operator(Arc::new(OperatorInner {
+        ui_info,
+        auth_gate,
+        flow_key: Zeroizing::new(random_bytes::<32>()?),
+        pending: Mutex::new(BTreeMap::new()),
+        static_routes,
+        slots,
+        vault,
+        outbound,
+        margin: loaded.server.refresh_margin_secs,
+        pending_ttl: loaded.server.pending_auth_ttl_secs,
+    }));
+    Ok((dp, op, ShutdownHandle(tracker)))
+}
